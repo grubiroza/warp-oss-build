@@ -1,0 +1,167 @@
+name: build
+run-name: ${{ inputs.mode }} (${{ inputs.profile }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: check = only compile, build = make the program
+        type: choice
+        options: [check, build]
+        default: check
+      profile:
+        description: rlto = what Warp ships (ThinLTO), release = faster build, less memory
+        type: choice
+        options: [rlto, release]
+        default: rlto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ inputs.mode }}
+  cancel-in-progress: true
+
+env:
+  WARP_COMMIT: 1ee63fe1878495b0a28875e95e1531d5cbb349a5
+  WARP_TAG: v0.2026.12.25.20.40.oss_00
+  RUSTUP_TOOLCHAIN: 1.100.1
+  PROTOC_URL: https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-win64.zip
+  PROTOC_SHA256: 45c8ba4bd45cee831504da9a1bd410e5c50e3a48bf658553de5586071e7640c0
+  TARGET: x86_64-pc-windows-msvc
+  # Same feature set as script/windows/bundle.ps1 -CHANNEL oss
+  FEATURES: release_bundle,gui,nld_classifier_v3,nld_heuristic_v2
+  PROFILE: ${{ inputs.profile }}
+  # Read by app/build.rs and by the program itself
+  GIT_RELEASE_TAG: v0.2026.12.25.20.40.oss_00
+  WARP_APP_NAME: WarpOss
+  CARGO_BIN_NAME: oss
+  CARGO_FULL_PROFILE: ${{ inputs.profile }}
+  # No debug info: less memory and disk on a standard runner
+  CARGO_PROFILE_RLTO_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  CARGO_TERM_COLOR: never
+  GIT_LFS_SKIP_SMUDGE: '1'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 340
+    steps:
+      - name: This repository (patches)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Machine and folders
+        run: |
+          $d = Get-PSDrive -PSProvider FileSystem | Where-Object Free | Sort-Object Free -Descending
+          $d | Format-Table Name, @{n='FreeGB';e={[int]($_.Free/1GB)}}
+          $m = Get-CimInstance Win32_ComputerSystem
+          "CPU $($m.NumberOfLogicalProcessors), RAM $([int]($m.TotalPhysicalMemory/1GB)) GB"
+          # Short paths: Windows limits them to 255 characters
+          $root = $d[0].Root
+          "SRC=${root}w" >> $env:GITHUB_ENV
+          "CARGO_HOME=${root}cargo" >> $env:GITHUB_ENV
+
+      - name: Warp source at the pinned commit
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --system core.longpaths true
+          git init -q $env:SRC
+          Set-Location $env:SRC
+          git config core.autocrlf false
+          git remote add origin https://github.com/warpdotdev/warp.git
+          git fetch -q --depth 1 origin $env:WARP_COMMIT
+          git checkout -q FETCH_HEAD
+          $head = git rev-parse HEAD
+          if ($head -ne $env:WARP_COMMIT) { throw "wrong commit: $head" }
+          git lfs install --local
+          git lfs pull -I 'crates/input_classifier/models/**'
+          git log -1 --format='%H %cI'
+
+      - name: Patches
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location $env:SRC
+          $p = @(Get-ChildItem "$env:GITHUB_WORKSPACE\patches\*.patch" | Sort-Object Name)
+          foreach ($f in $p) { "applying $($f.Name)"; git apply --check $f.FullName; git apply $f.FullName }
+          "patches: $($p.Count)"
+          git diff --stat
+
+      - name: Rust and protoc
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET --no-self-update
+          rustc -V
+          $zip = "$env:RUNNER_TEMP\protoc.zip"
+          Invoke-WebRequest $env:PROTOC_URL -OutFile $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($h -ne $env:PROTOC_SHA256) { throw "protoc hash mismatch: $h" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\protoc"
+          "PROTOC=$env:RUNNER_TEMP\protoc\bin\protoc.exe" >> $env:GITHUB_ENV
+          "$env:RUNNER_TEMP\protoc\bin" >> $env:GITHUB_PATH
+
+      - name: Fetch dependencies exactly as locked
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location $env:SRC
+          cargo fetch --locked --target $env:TARGET
+
+      - name: Check
+        if: inputs.mode == 'check'
+        run: |
+          Set-Location $env:SRC
+          cargo check --locked -p warp --profile $env:PROFILE --bin warp-oss --features $env:FEATURES --target $env:TARGET
+          exit $LASTEXITCODE
+
+      - name: Build
+        if: inputs.mode == 'build'
+        run: |
+          Set-Location $env:SRC
+          cargo build --locked -p warp --profile $env:PROFILE --bin warp-oss --features $env:FEATURES --target $env:TARGET
+          exit $LASTEXITCODE
+
+      - name: Free space after compiling
+        if: always()
+        run: Get-PSDrive -PSProvider FileSystem | Where-Object Free | Format-Table Name, @{n='FreeGB';e={[int]($_.Free/1GB)}}
+
+      - name: Put the program together
+        if: inputs.mode == 'build'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t = "$env:SRC\target\$env:TARGET\$env:PROFILE"
+          $a = "$env:SRC\app\assets\windows\x64"
+          $o = "$env:RUNNER_TEMP\WarpOss"
+          # Same files as script/windows/windows-installer.iss
+          New-Item -ItemType Directory "$o\x64", "$o\resources" | Out-Null
+          Copy-Item "$t\warp-oss.exe" $o
+          Copy-Item "$a\conpty.dll", "$a\dxcompiler.dll", "$a\dxil.dll", "$a\vcruntime140.dll", "$a\vcruntime140_1.dll", "$a\msvcp140.dll" $o
+          Copy-Item "$a\OpenConsole.exe" "$o\x64"
+          Copy-Item "$env:SRC\app\channels\oss\icon\no-padding\icon.ico" $o
+          Copy-Item "$env:SRC\app\assets\bundled\bootstrap\pwsh.ps1" $o
+          Copy-Item "$env:SRC\resources\bundled" "$o\resources" -Recurse
+          Copy-Item "$env:SRC\LICENSE-AGPL", "$env:SRC\LICENSE-MIT" $o
+          New-Item -ItemType Directory "$o\resources\bundled\metadata" -Force | Out-Null
+          @{ warp_version = $env:GIT_RELEASE_TAG } | ConvertTo-Json | Set-Content "$o\resources\bundled\metadata\version.json"
+          $s = Start-Process "$o\warp-oss.exe" -ArgumentList 'dump-settings-schema', "$o\resources\settings_schema.json" -PassThru
+          if (-not $s.WaitForExit(120000)) { $s.Kill(); '::warning::settings schema timed out' }
+          elseif ($s.ExitCode -ne 0) { "::warning::settings schema exit code $($s.ExitCode)" }
+          Get-ChildItem $o -Recurse -File -Include *.exe, *.dll | ForEach-Object {
+            '{0}  {1,7:N1} MB  {2}' -f (Get-FileHash $_ -Algorithm SHA256).Hash, ($_.Length/1MB), $_.FullName.Substring($o.Length + 1)
+          } | Tee-Object "$o\SHA256SUMS.txt"
+
+      - name: Upload the program
+        if: inputs.mode == 'build'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WarpOss-${{ inputs.profile }}
+          path: ${{ runner.temp }}/WarpOss
+          if-no-files-found: error
+          retention-days: 3
