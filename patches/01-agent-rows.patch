@@ -1,0 +1,537 @@
+diff --git a/app/src/terminal/cli_agent_sessions/mod.rs b/app/src/terminal/cli_agent_sessions/mod.rs
+index f743355..09bdb20 100644
+--- a/app/src/terminal/cli_agent_sessions/mod.rs
++++ b/app/src/terminal/cli_agent_sessions/mod.rs
+@@ -239,7 +239,11 @@ impl CLIAgentSession {
+                 CLIAgentSessionStatus::InProgress
+             }
+             CLIAgentEventType::ToolComplete => {
+-                if !matches!(self.status, CLIAgentSessionStatus::Blocked { .. }) {
++                // `Success` too: background work can wake the agent without a new prompt.
++                if !matches!(
++                    self.status,
++                    CLIAgentSessionStatus::Blocked { .. } | CLIAgentSessionStatus::Success
++                ) {
+                     return None;
+                 }
+                 self.clear_permission_scoped_state();
+@@ -249,11 +253,8 @@ impl CLIAgentSession {
+                 self.session_context.query = event.payload.query.clone();
+                 self.session_context.response = event.payload.response.clone();
+                 self.clear_permission_scoped_state();
+-                // The agent will wake itself again once that work finishes, so this turn
+-                // boundary is a pause rather than the end of the session.
+-                if event.payload.has_pending_background_work() {
+-                    return None;
+-                }
++                // The answer is ready even if background work or a schedule may wake the agent
++                // again later; otherwise an agent with a standing schedule never looks done.
+                 CLIAgentSessionStatus::Success
+             }
+             CLIAgentEventType::StopFailure => {
+@@ -302,6 +303,10 @@ impl CLIAgentSession {
+             CLIAgentEventType::IdlePrompt => return None,
+             CLIAgentEventType::SessionStart => {
+                 self.plugin_version = event.payload.plugin_version.clone();
++                // Registration assumes the agent is working. Before the first prompt it is idle.
++                if self.session_context.query.is_none() {
++                    self.status = CLIAgentSessionStatus::Success;
++                }
+                 return None;
+             }
+             CLIAgentEventType::Unknown(_) => return None,
+diff --git a/app/src/ui_components/icon_with_status.rs b/app/src/ui_components/icon_with_status.rs
+index a6a51b3..1f5295b 100644
+--- a/app/src/ui_components/icon_with_status.rs
++++ b/app/src/ui_components/icon_with_status.rs
+@@ -10,6 +10,8 @@ use warpui::elements::{
+ 
+ use crate::ai::agent::conversation::{ConversationStatus, StatusColorStyle};
+ use crate::terminal::CLIAgent;
++use crate::ui_components::sidebar_style;
++use crate::ui_components::working_ring::WorkingRing;
+ 
+ /// Background color used for the Oz agent's circle when it is running in an ambient (cloud)
+ /// run. Matches the Oz brand purple used in the cloud-mode design spec.
+@@ -453,7 +455,39 @@ fn render_with_optional_status_badge(
+             .with_height(total_size)
+             .finish();
+     };
++    let style = sidebar_style::current();
++    if matches!(status, ConversationStatus::InProgress) {
++        // Working: a turning ring around the circle instead of a badge on its corner.
++        let margin = style.ring_gap + style.ring_thickness;
++        let mut stack = Stack::new().with_child(
++            ConstrainedBox::new(circle)
++                .with_width(total_size)
++                .with_height(total_size)
++                .finish(),
++        );
++        stack.add_positioned_child(
++            WorkingRing::new(circle_size(total_size) + 2. * margin, style).finish(),
++            OffsetPositioning::offset_from_parent(
++                vec2f(-margin, -margin),
++                ParentOffsetBounds::Unbounded,
++                ParentAnchor::TopLeft,
++                ChildAnchor::TopLeft,
++            ),
++        );
++        return ConstrainedBox::new(stack.finish())
++            .with_width(total_size)
++            .with_height(total_size)
++            .finish();
++    }
+     let (icon, color) = status.status_icon_and_color(theme, StatusColorStyle::Standard);
++    // Done: a solid badge, so it stands out from the row.
++    let (color, badge_background) = match status {
++        ConversationStatus::Success => (
++            style.done_icon,
++            Some(WarpThemeFill::Solid(style.done_background)),
++        ),
++        _ => (color, None),
++    };
+     let badge_icon_diameter = badge_icon_size(total_size, badge_style);
+     let pad = badge_padding(total_size, badge_style);
+     let badge_icon = ConstrainedBox::new(icon.to_warpui_icon(WarpThemeFill::Solid(color)).finish())
+@@ -464,10 +498,13 @@ fn render_with_optional_status_badge(
+         BadgeInnerShape::Circle => Radius::Percentage(50.),
+         BadgeInnerShape::RoundedSquare { radius_px } => Radius::Pixels(radius_px),
+     };
+-    let badge = Container::new(badge_icon)
++    let mut badge = Container::new(badge_icon)
+         .with_uniform_padding(pad)
+-        .with_corner_radius(CornerRadius::with_all(inner_radius))
+-        .finish();
++        .with_corner_radius(CornerRadius::with_all(inner_radius));
++    if let Some(background) = badge_background {
++        badge = badge.with_background(background);
++    }
++    let badge = badge.finish();
+     // Cutout ring around the badge; always circular (only the inner holder varies).
+     let badge_with_ring = Container::new(badge)
+         .with_uniform_padding(pad)
+diff --git a/app/src/ui_components/mod.rs b/app/src/ui_components/mod.rs
+index 74f4939..a195afa 100644
+--- a/app/src/ui_components/mod.rs
++++ b/app/src/ui_components/mod.rs
+@@ -14,7 +14,9 @@ pub mod json_tree;
+ pub(crate) mod menu_button;
+ pub(crate) mod red_notification_dot;
+ pub(crate) mod render_file_search_row;
++pub(crate) mod sidebar_style;
+ pub mod tab_selector;
+ pub(crate) mod window_focus_dimming;
++pub(crate) mod working_ring;
+ 
+ const BORDER_RADIUS: f32 = 4.;
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+new file mode 100644
+index 0000000..3112759
+--- /dev/null
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -0,0 +1,178 @@
++//! Look of agent rows in the vertical tabs panel. Every value can be overridden in
++//! `sidebar_style.json` in the local config directory; the file is re-read while the app runs,
++//! so colors, sizes and speed can be tuned without rebuilding.
++
++use std::path::PathBuf;
++use std::time::{Duration, SystemTime};
++
++use instant::Instant;
++use parking_lot::Mutex;
++use pathfinder_color::ColorU;
++use serde::Deserialize;
++
++const FILE_NAME: &str = "sidebar_style.json";
++/// The style is read while rendering, so the file's timestamp is checked at most this often.
++const CHECK_INTERVAL: Duration = Duration::from_secs(1);
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct SidebarStyle {
++    /// Whether rows are tinted with their tab color.
++    pub show_tab_colors: bool,
++    pub selected_background: ColorU,
++    pub selected_border: ColorU,
++    /// Title opacity (in %) of terminals without a running agent or command.
++    pub idle_title_opacity: u8,
++    /// Total size of the row icon, including the status badge.
++    pub icon_size: f32,
++    pub ring_color: ColorU,
++    pub ring_thickness: f32,
++    /// Space between the icon and the ring.
++    pub ring_gap: f32,
++    /// Length of the bright part of the ring, in degrees.
++    pub ring_arc: f32,
++    /// Opacity (in %) of the full circle behind the bright part.
++    pub ring_track_opacity: u8,
++    pub ring_turn_ms: u64,
++    pub ring_frame_ms: u64,
++    pub done_background: ColorU,
++    pub done_icon: ColorU,
++}
++
++impl Default for SidebarStyle {
++    fn default() -> Self {
++        Self {
++            show_tab_colors: false,
++            selected_background: ColorU::new(0x73, 0x47, 0x38, 0xff),
++            selected_border: ColorU::new(0x9a, 0x61, 0x4c, 0xff),
++            idle_title_opacity: 50,
++            icon_size: 26.,
++            ring_color: ColorU::new(0xe5, 0xa0, 0x1a, 0xff),
++            ring_thickness: 2.,
++            ring_gap: 1.5,
++            ring_arc: 200.,
++            ring_track_opacity: 20,
++            ring_turn_ms: 1100,
++            ring_frame_ms: 50,
++            done_background: ColorU::new(0x57, 0xc7, 0x8a, 0xff),
++            done_icon: ColorU::new(0x10, 0x23, 0x1a, 0xff),
++        }
++    }
++}
++
++/// The file's contents: every field is optional, colors are `#rrggbb`.
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct StyleFile {
++    show_tab_colors: Option<bool>,
++    selected_background: Option<String>,
++    selected_border: Option<String>,
++    idle_title_opacity: Option<u8>,
++    icon_size: Option<f32>,
++    ring_color: Option<String>,
++    ring_thickness: Option<f32>,
++    ring_gap: Option<f32>,
++    ring_arc: Option<f32>,
++    ring_track_opacity: Option<u8>,
++    ring_turn_ms: Option<u64>,
++    ring_frame_ms: Option<u64>,
++    done_background: Option<String>,
++    done_icon: Option<String>,
++}
++
++impl StyleFile {
++    fn into_style(self) -> SidebarStyle {
++        let default = SidebarStyle::default();
++        let color = |value: Option<String>, fallback: ColorU| {
++            value.as_deref().and_then(parse_color).unwrap_or(fallback)
++        };
++        // `clamp` keeps NaN, which JSON cannot express.
++        let size = |value: Option<f32>, fallback: f32, min: f32, max: f32| {
++            value.unwrap_or(fallback).clamp(min, max)
++        };
++        SidebarStyle {
++            show_tab_colors: self.show_tab_colors.unwrap_or(default.show_tab_colors),
++            selected_background: color(self.selected_background, default.selected_background),
++            selected_border: color(self.selected_border, default.selected_border),
++            idle_title_opacity: self
++                .idle_title_opacity
++                .unwrap_or(default.idle_title_opacity)
++                .min(100),
++            icon_size: size(self.icon_size, default.icon_size, 16., 40.),
++            ring_color: color(self.ring_color, default.ring_color),
++            ring_thickness: size(self.ring_thickness, default.ring_thickness, 0.5, 6.),
++            ring_gap: size(self.ring_gap, default.ring_gap, 0., 6.),
++            ring_arc: size(self.ring_arc, default.ring_arc, 10., 360.),
++            ring_track_opacity: self
++                .ring_track_opacity
++                .unwrap_or(default.ring_track_opacity)
++                .min(100),
++            ring_turn_ms: self
++                .ring_turn_ms
++                .unwrap_or(default.ring_turn_ms)
++                .clamp(200, 10_000),
++            ring_frame_ms: self
++                .ring_frame_ms
++                .unwrap_or(default.ring_frame_ms)
++                .clamp(16, 1_000),
++            done_background: color(self.done_background, default.done_background),
++            done_icon: color(self.done_icon, default.done_icon),
++        }
++    }
++}
++
++fn parse_color(value: &str) -> Option<ColorU> {
++    let hex = value.trim().strip_prefix('#')?;
++    if hex.len() != 6 {
++        return None;
++    }
++    let rgb = u32::from_str_radix(hex, 16).ok()?;
++    Some(ColorU::from_u32((rgb << 8) | 0xff))
++}
++
++struct CachedStyle {
++    style: SidebarStyle,
++    modified: Option<SystemTime>,
++    checked_at: Instant,
++}
++
++static CACHE: Mutex<Option<CachedStyle>> = Mutex::new(None);
++
++fn file_path() -> PathBuf {
++    warp_core::paths::config_local_dir().join(FILE_NAME)
++}
++
++fn read_style() -> SidebarStyle {
++    let Ok(contents) = std::fs::read_to_string(file_path()) else {
++        return SidebarStyle::default();
++    };
++    match serde_json::from_str::<StyleFile>(&contents) {
++        Ok(file) => file.into_style(),
++        Err(err) => {
++            log::warn!("Ignoring invalid {FILE_NAME}: {err}");
++            SidebarStyle::default()
++        }
++    }
++}
++
++/// The current style.
++pub(crate) fn current() -> SidebarStyle {
++    let mut cache = CACHE.lock();
++    if let Some(cached) = cache.as_ref()
++        && cached.checked_at.elapsed() < CHECK_INTERVAL
++    {
++        return cached.style;
++    }
++    let modified = std::fs::metadata(file_path())
++        .and_then(|metadata| metadata.modified())
++        .ok();
++    let style = match cache.as_ref() {
++        Some(cached) if cached.modified == modified => cached.style,
++        _ => read_style(),
++    };
++    *cache = Some(CachedStyle {
++        style,
++        modified,
++        checked_at: Instant::now(),
++    });
++    style
++}
+diff --git a/app/src/ui_components/working_ring.rs b/app/src/ui_components/working_ring.rs
+new file mode 100644
+index 0000000..c5e6d55
+--- /dev/null
++++ b/app/src/ui_components/working_ring.rs
+@@ -0,0 +1,122 @@
++//! A ring that keeps turning around an agent's icon while the agent is working.
++
++use std::f32::consts::{FRAC_PI_2, TAU};
++use std::sync::LazyLock;
++use std::time::Duration;
++
++use instant::Instant;
++use warp_core::ui::color::coloru_with_opacity;
++use warpui::elements::{Border, CornerRadius, Fill as ElementFill, Point, Radius};
++use warpui::event::DispatchedEvent;
++use warpui::geometry::rect::RectF;
++use warpui::geometry::vector::{Vector2F, vec2f};
++use warpui::{
++    AfterLayoutContext, AppContext, Element, EventContext, LayoutContext, PaintContext,
++    SizeConstraint,
++};
++
++use super::sidebar_style::SidebarStyle;
++
++/// Elements are rebuilt on every render. Measuring time from one shared moment keeps the ring
++/// turning smoothly across renders and keeps all rings in step.
++static STARTED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
++
++pub(crate) struct WorkingRing {
++    diameter: f32,
++    style: SidebarStyle,
++    size: Option<Vector2F>,
++    origin: Option<Point>,
++}
++
++impl WorkingRing {
++    pub(crate) fn new(diameter: f32, style: SidebarStyle) -> Self {
++        Self {
++            diameter,
++            style,
++            size: None,
++            origin: None,
++        }
++    }
++}
++
++impl Element for WorkingRing {
++    fn layout(
++        &mut self,
++        _constraint: SizeConstraint,
++        _ctx: &mut LayoutContext,
++        _app: &AppContext,
++    ) -> Vector2F {
++        let size = vec2f(self.diameter, self.diameter);
++        self.size = Some(size);
++        size
++    }
++
++    fn after_layout(&mut self, _ctx: &mut AfterLayoutContext, _app: &AppContext) {}
++
++    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, _app: &AppContext) {
++        self.origin = Some(Point::from_vec2f(origin, ctx.scene.z_index()));
++        let SidebarStyle {
++            ring_color,
++            ring_thickness,
++            ring_arc,
++            ring_track_opacity,
++            ring_turn_ms,
++            ring_frame_ms,
++            ..
++        } = self.style;
++        let round = CornerRadius::with_all(Radius::Percentage(50.));
++
++        ctx.scene
++            .draw_rect_without_hit_recording(RectF::new(
++                origin,
++                vec2f(self.diameter, self.diameter),
++            ))
++            .with_border(
++                Border::all(ring_thickness).with_border_fill(ElementFill::Solid(
++                    coloru_with_opacity(ring_color, ring_track_opacity),
++                )),
++            )
++            .with_corner_radius(round);
++
++        // The bright part is a row of overlapping dots that fades towards its tail.
++        let radius = (self.diameter - ring_thickness) / 2.;
++        let center = origin + vec2f(self.diameter / 2., self.diameter / 2.);
++        let elapsed_ms = STARTED_AT.elapsed().as_millis() as u64 % ring_turn_ms;
++        let head = elapsed_ms as f32 / ring_turn_ms as f32 * TAU - FRAC_PI_2;
++        let arc = ring_arc.to_radians();
++        let dots = ((arc * radius / (ring_thickness * 0.5)).ceil() as usize).clamp(2, 200);
++        for i in (0..dots).rev() {
++            let position = i as f32 / (dots - 1) as f32;
++            let angle = head - arc * position;
++            let dot_origin = center + vec2f(angle.cos(), angle.sin()) * radius
++                - vec2f(ring_thickness / 2., ring_thickness / 2.);
++            let opacity = (100. * (1. - position).powf(1.4)).round() as u8;
++            ctx.scene
++                .draw_rect_without_hit_recording(RectF::new(
++                    dot_origin,
++                    vec2f(ring_thickness, ring_thickness),
++                ))
++                .with_background(ElementFill::Solid(coloru_with_opacity(ring_color, opacity)))
++                .with_corner_radius(round);
++        }
++
++        ctx.repaint_after(Duration::from_millis(ring_frame_ms));
++    }
++
++    fn size(&self) -> Option<Vector2F> {
++        self.size
++    }
++
++    fn origin(&self) -> Option<Point> {
++        self.origin
++    }
++
++    fn dispatch_event(
++        &mut self,
++        _event: &DispatchedEvent,
++        _ctx: &mut EventContext,
++        _app: &AppContext,
++    ) -> bool {
++        false
++    }
++}
+diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
+index 9a6f0ca..02921a4 100644
+--- a/app/src/workspace/view/vertical_tabs.rs
++++ b/app/src/workspace/view/vertical_tabs.rs
+@@ -71,6 +71,7 @@ use crate::terminal::{CLIAgent, TerminalView};
+ use crate::ui_components::agent_icon::terminal_view_agent_icon_variant;
+ use crate::ui_components::buttons::combo_inner_button;
+ use crate::ui_components::icon_with_status::{IconWithStatusVariant, render_icon_with_status};
++use crate::ui_components::sidebar_style;
+ use crate::util::bindings::keybinding_name_to_display_string;
+ use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
+ use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
+@@ -280,7 +281,7 @@ fn render_pane_icon_with_status(
+ ) -> Box<dyn Element> {
+     render_icon_with_status(
+         variant,
+-        VERTICAL_TABS_ICON_SIZE,
++        sidebar_style::current().icon_size,
+         0.,
+         theme,
+         theme.background(),
+@@ -424,23 +425,34 @@ fn render_pane_row_element(
+         } else {
+             stack_position.corner_radius()
+         };
+-        let mut container = Container::new(Clipped::new(content).finish())
+-            .with_padding(padding)
+-            .with_corner_radius(corner_radius);
+-
+-        if let Some(background) = pane_row_background(
+-            pane_color,
+-            is_selected,
+-            is_in_multi_selection,
+-            state.is_hovered(),
+-            is_being_dragged,
+-            theme,
+-        ) {
++        // The padding is inside the clip, so the ring around a working agent's icon can extend
++        // into it.
++        let content = Container::new(content).with_padding(padding).finish();
++        let mut container =
++            Container::new(Clipped::new(content).finish()).with_corner_radius(corner_radius);
++
++        let style = sidebar_style::current();
++        let highlight_selected = is_selected && !style.show_tab_colors;
++        let background = if highlight_selected {
++            Some(ThemeFill::Solid(style.selected_background))
++        } else {
++            pane_row_background(
++                pane_color.filter(|_| style.show_tab_colors),
++                is_selected,
++                is_in_multi_selection,
++                state.is_hovered(),
++                is_being_dragged,
++                theme,
++            )
++        };
++        if let Some(background) = background {
+             container = container.with_background(background);
+         }
+ 
+         let pane: Box<dyn Element> = container
+-            .with_border(Border::all(1.).with_border_fill(if is_selected {
++            .with_border(Border::all(1.).with_border_fill(if highlight_selected {
++                ElementFill::Solid(style.selected_border)
++            } else if is_selected {
+                 internal_colors::fg_overlay_3(theme).into()
+             } else {
+                 ElementFill::None
+@@ -7374,11 +7386,29 @@ pub(super) fn render_detail_sidecar(
+     })
+ }
+ 
++/// A terminal in which neither an agent nor a command is running.
++fn is_idle_terminal(typed: &TypedPane<'_>, app: &AppContext) -> bool {
++    let TypedPane::Terminal(terminal_pane) = typed else {
++        return false;
++    };
++    let terminal_view = terminal_pane.terminal_view(app).as_ref(app);
++    CLIAgentSessionsModel::as_ref(app)
++        .session(terminal_view.id())
++        .is_none()
++        && !terminal_view.is_long_running_and_user_controlled()
++}
++
+ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn Element> {
+     let effective_subtitle = props.subtitle.clone();
+     let appearance = Appearance::as_ref(app);
+     let theme = appearance.theme();
+     let main_text_color = theme.main_text_color(theme.background());
++    let is_selected = props.is_active_tab && props.is_focused;
++    let main_text_color = if !is_selected && is_idle_terminal(&props.typed, app) {
++        main_text_color.with_opacity(sidebar_style::current().idle_title_opacity)
++    } else {
++        main_text_color
++    };
+     let sub_text_color = theme.sub_text_color(theme.background());
+     let font_family = appearance.ui_font_family();
+     let has_indicator = props.typed.badge(app).is_some() || has_unread_activity(&props.typed, app);
