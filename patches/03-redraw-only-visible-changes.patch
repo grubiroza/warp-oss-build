@@ -120,6 +120,31 @@ index 362647a..595c0fb 100644
                  }
              }
          });
+diff --git a/crates/warpui_core/src/core/autotracking/autotracking_tests.rs b/crates/warpui_core/src/core/autotracking/autotracking_tests.rs
+index 03236e9..828c3eb 100644
+--- a/crates/warpui_core/src/core/autotracking/autotracking_tests.rs
++++ b/crates/warpui_core/src/core/autotracking/autotracking_tests.rs
+@@ -280,12 +280,18 @@ fn test_model_updates_multiple_views() {
+         assert_eq!(first_render_counter.load(Ordering::Relaxed), 3);
+         assert_eq!(second_render_counter.load(Ordering::Relaxed), 2);
+ 
+-        // Update a field on the model that _only_ the second view depends on and confirm that is
+-        // the only view rerendered
++        // Update a field on the model that _only_ the second view depends on. That view is not
++        // part of the window's view tree, so it waits for the next redraw
+         model_handle.update(&mut app, |model, _| {
+             *model.third -= 55;
+         });
+         assert_eq!(first_render_counter.load(Ordering::Relaxed), 3);
++        assert_eq!(second_render_counter.load(Ordering::Relaxed), 2);
++
++        model_handle.update(&mut app, |model, _| {
++            *model.first += 100;
++        });
++        assert_eq!(first_render_counter.load(Ordering::Relaxed), 4);
+         assert_eq!(second_render_counter.load(Ordering::Relaxed), 3);
+     });
+ }
 diff --git a/crates/warpui_core/src/core/autotracking/mod.rs b/crates/warpui_core/src/core/autotracking/mod.rs
 index 8c36090..c8a92f4 100644
 --- a/crates/warpui_core/src/core/autotracking/mod.rs
