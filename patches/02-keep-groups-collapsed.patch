@@ -1,0 +1,17 @@
+diff --git a/app/src/workspace/view.rs b/app/src/workspace/view.rs
+index d394765..831e7ca 100644
+--- a/app/src/workspace/view.rs
++++ b/app/src/workspace/view.rs
+@@ -13153,7 +13153,11 @@ impl Workspace {
+             if let Some(new_tab) = self.tabs.get_mut(new_idx) {
+                 new_tab.group_id = Some(group_id);
+             }
+-            self.expand_tab_group(group_id, ctx);
++            // While restoring, each tab briefly inherits the group of the tab before it.
++            // Expanding that group here would lose its saved collapsed state.
++            if !is_restoration {
++                self.expand_tab_group(group_id, ctx);
++            }
+         }
+ 
+         if !is_restoration {
