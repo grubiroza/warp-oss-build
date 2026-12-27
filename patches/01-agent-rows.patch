@@ -1,21 +1,8 @@
 diff --git a/app/src/terminal/cli_agent_sessions/mod.rs b/app/src/terminal/cli_agent_sessions/mod.rs
-index f743355..09bdb20 100644
+index f743355..0d2f439 100644
 --- a/app/src/terminal/cli_agent_sessions/mod.rs
 +++ b/app/src/terminal/cli_agent_sessions/mod.rs
-@@ -239,7 +239,11 @@ impl CLIAgentSession {
-                 CLIAgentSessionStatus::InProgress
-             }
-             CLIAgentEventType::ToolComplete => {
--                if !matches!(self.status, CLIAgentSessionStatus::Blocked { .. }) {
-+                // `Success` too: background work can wake the agent without a new prompt.
-+                if !matches!(
-+                    self.status,
-+                    CLIAgentSessionStatus::Blocked { .. } | CLIAgentSessionStatus::Success
-+                ) {
-                     return None;
-                 }
-                 self.clear_permission_scoped_state();
-@@ -249,11 +253,8 @@ impl CLIAgentSession {
+@@ -249,11 +249,8 @@ impl CLIAgentSession {
                  self.session_context.query = event.payload.query.clone();
                  self.session_context.response = event.payload.response.clone();
                  self.clear_permission_scoped_state();
@@ -29,7 +16,7 @@ index f743355..09bdb20 100644
                  CLIAgentSessionStatus::Success
              }
              CLIAgentEventType::StopFailure => {
-@@ -302,6 +303,10 @@ impl CLIAgentSession {
+@@ -302,6 +299,10 @@ impl CLIAgentSession {
              CLIAgentEventType::IdlePrompt => return None,
              CLIAgentEventType::SessionStart => {
                  self.plugin_version = event.payload.plugin_version.clone();
