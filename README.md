@@ -4,7 +4,7 @@ Personal recipe that builds the open source [Warp](https://github.com/warpdotdev
 
 Not affiliated with or endorsed by Warp. No binaries are published here: build artifacts are for personal testing and expire after a few days.
 
-- `.github/workflows/build.yml` – manual runs only. `check` compiles without producing a program, `build` produces the program.
+- `.github/workflows/build.yml` – manual runs only. `check` compiles without producing a program, `test` runs the tests of the UI framework, `build` produces the program.
 - `patches/*.patch` – applied in name order on top of the pinned Warp commit. Empty means unmodified Warp.
 - The Warp commit, Rust version and every download are pinned in the workflow. Updating means changing `WARP_COMMIT` and `WARP_TAG`.
 

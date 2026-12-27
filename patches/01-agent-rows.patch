@@ -1,3 +1,22 @@
+diff --git a/app/assets/bundled/svg/folder-solid-open.svg b/app/assets/bundled/svg/folder-solid-open.svg
+new file mode 100644
+index 0000000..c8b8ee3
+--- /dev/null
++++ b/app/assets/bundled/svg/folder-solid-open.svg
+@@ -0,0 +1,4 @@
++<svg width="24" height="24" viewBox="1.2 1.2 21.6 21.6" fill="none" xmlns="http://www.w3.org/2000/svg">
++<path d="M2 6.2A2.2 2.2 0 0 1 4.2 4h4.1c.7 0 1.3.3 1.7.9l1.1 1.6h6.7A2.2 2.2 0 0 1 20 8.7V9H6.6C5.1 9 3.8 9.9 3.3 11.3L2 15.2z" fill="#FF0000" fill-opacity="0.5"/>
++<path d="M6.6 10.4h14.7c.9 0 1.5.8 1.3 1.6l-1.7 6.5A2 2 0 0 1 19 20H3.2c-.7 0-1.1-.6-.9-1.2l2.4-7.1c.3-.8 1-1.3 1.9-1.3z" fill="#FF0000"/>
++</svg>
+diff --git a/app/assets/bundled/svg/folder-solid.svg b/app/assets/bundled/svg/folder-solid.svg
+new file mode 100644
+index 0000000..f7fb3b1
+--- /dev/null
++++ b/app/assets/bundled/svg/folder-solid.svg
+@@ -0,0 +1,3 @@
++<svg width="24" height="24" viewBox="1.2 1.2 21.6 21.6" fill="none" xmlns="http://www.w3.org/2000/svg">
++<path d="M2.5 6.2A2.2 2.2 0 0 1 4.7 4h4.4c.7 0 1.3.3 1.7.9l1.1 1.6h7.4a2.2 2.2 0 0 1 2.2 2.2v9.1a2.2 2.2 0 0 1-2.2 2.2H4.7a2.2 2.2 0 0 1-2.2-2.2z" fill="#FF0000"/>
++</svg>
 diff --git a/app/src/terminal/cli_agent.rs b/app/src/terminal/cli_agent.rs
 index 62e9bfa..1848c10 100644
 --- a/app/src/terminal/cli_agent.rs
@@ -42,7 +61,7 @@ index f743355..0d2f439 100644
              }
              CLIAgentEventType::Unknown(_) => return None,
 diff --git a/app/src/ui_components/icon_with_status.rs b/app/src/ui_components/icon_with_status.rs
-index a6a51b3..8f97327 100644
+index a6a51b3..0cfdd96 100644
 --- a/app/src/ui_components/icon_with_status.rs
 +++ b/app/src/ui_components/icon_with_status.rs
 @@ -1,15 +1,18 @@
@@ -55,18 +74,27 @@ index a6a51b3..8f97327 100644
  use warpui::elements::{
 -    ChildAnchor, ConstrainedBox, Container, CornerRadius, Element, OffsetPositioning, ParentAnchor,
 -    ParentElement, ParentOffsetBounds, Radius, Stack,
-+    Align, ChildAnchor, ConstrainedBox, Container, CornerRadius, Element, OffsetPositioning,
-+    ParentAnchor, ParentElement, ParentOffsetBounds, Radius, Stack,
++    Align, ChildAnchor, ConstrainedBox, Container, CornerRadius, Element, Icon as WarpUiIcon,
++    OffsetPositioning, ParentAnchor, ParentElement, ParentOffsetBounds, Radius, Stack,
  };
  
  use crate::ai::agent::conversation::{ConversationStatus, StatusColorStyle};
  use crate::terminal::CLIAgent;
-+use crate::ui_components::sidebar_style;
++use crate::ui_components::sidebar_style::{self, WorkingIndicator};
 +use crate::ui_components::working_ring::WorkingRing;
  
  /// Background color used for the Oz agent's circle when it is running in an ambient (cloud)
  /// run. Matches the Oz brand purple used in the cloud-mode design spec.
-@@ -229,6 +232,13 @@ pub(crate) fn render_icon_with_status_with_badge_style(
+@@ -31,6 +34,8 @@ const DEFAULT_BADGE_RATIO: f32 = 0.57;
+ const DEFAULT_BADGE_ICON_RATIO: f32 = 0.34;
+ const CLOUD_RATIO: f32 = 0.57;
+ const STATUS_IN_CLOUD_RATIO: f32 = 0.285;
++/// A folder has corners, so its ring is a bit larger than the one around a circle.
++const FOLDER_RING_GAP: f32 = 1.5;
+ 
+ /// Status-badge geometry override. Pass [`StatusBadgeStyle::DEFAULT`] for today's look.
+ #[derive(Clone, Copy)]
+@@ -229,6 +234,13 @@ pub(crate) fn render_icon_with_status_with_badge_style(
              status,
              is_ambient,
          } => {
@@ -80,7 +108,7 @@ index a6a51b3..8f97327 100644
              let brand_color = agent
                  .brand_color()
                  .unwrap_or(ColorU::new(100, 100, 100, 255));
-@@ -432,6 +442,63 @@ fn render_with_cloud_status_badge(
+@@ -432,6 +444,103 @@ fn render_with_cloud_status_badge(
          .finish()
  }
  
@@ -102,6 +130,41 @@ index a6a51b3..8f97327 100644
 +    )
 +}
 +
++/// The folder that stands for a tab group, drawn in the group's color where an agent has its brand
++/// circle, with the same ring and badge.
++pub(crate) fn render_folder_icon(
++    is_open: bool,
++    color: ColorU,
++    is_working: bool,
++    badge: Option<&ConversationStatus>,
++    total_size: f32,
++    theme: &WarpTheme,
++) -> Box<dyn Element> {
++    let path = if is_open {
++        "bundled/svg/folder-solid-open.svg"
++    } else {
++        "bundled/svg/folder-solid.svg"
++    };
++    let folder = ConstrainedBox::new(WarpUiIcon::new(path, color).finish())
++        .with_width(circle_size(total_size))
++        .with_height(circle_size(total_size))
++        .finish();
++    let icon = render_with_optional_status_badge(
++        folder,
++        badge,
++        total_size,
++        0.,
++        StatusBadgeStyle::DEFAULT,
++        theme,
++        theme.background(),
++    );
++    if is_working {
++        render_with_working_ring(icon, total_size, FOLDER_RING_GAP)
++    } else {
++        icon
++    }
++}
++
 +/// Places the circle in the top-left corner of a box that is `total_size` large, where it also is
 +/// when a badge or a ring is attached. A `ConstrainedBox` alone would shrink to the circle.
 +fn render_circle_in_box(circle: Box<dyn Element>, total_size: f32) -> Box<dyn Element> {
@@ -111,14 +174,19 @@ index a6a51b3..8f97327 100644
 +        .finish()
 +}
 +
-+/// Adds a turning ring around the brand circle of `icon`. The ring is painted first, so a badge
-+/// that is part of `icon` stays on top of it.
-+pub(crate) fn render_with_working_ring(
++/// Adds a turning ring around the brand circle of `icon`, `extra_gap` further out than the style
++/// says. The ring is painted first, so a badge that is part of `icon` stays on top of it. Without
++/// the ring if rows show their working agents with dots.
++fn render_with_working_ring(
 +    icon: Box<dyn Element>,
 +    total_size: f32,
++    extra_gap: f32,
 +) -> Box<dyn Element> {
 +    let style = sidebar_style::current();
-+    let margin = style.ring_gap + style.ring_thickness;
++    if style.working_indicator == WorkingIndicator::Dots {
++        return render_circle_in_box(icon, total_size);
++    }
++    let margin = style.ring_gap + extra_gap + style.ring_thickness;
 +    let mut stack = Stack::new();
 +    stack.add_positioned_child(
 +        WorkingRing::new(circle_size(total_size) + 2. * margin, style).finish(),
@@ -144,7 +212,7 @@ index a6a51b3..8f97327 100644
  /// Adds a status badge with a cutout ring to the bottom-right of the circle.
  fn render_with_optional_status_badge(
      circle: Box<dyn Element>,
-@@ -445,15 +512,26 @@ fn render_with_optional_status_badge(
+@@ -445,15 +554,26 @@ fn render_with_optional_status_badge(
      let Some(status) = status else {
          // No status badge: still reserve the full `total_size` footprint the caller
          // asked for, so badged and un-badged variants occupy identical space.
@@ -159,7 +227,7 @@ index a6a51b3..8f97327 100644
      };
 +    if matches!(status, ConversationStatus::InProgress) {
 +        // Working: a turning ring around the circle instead of a badge on its corner.
-+        return render_with_working_ring(circle, total_size);
++        return render_with_working_ring(circle, total_size, 0.);
 +    }
 +    let style = sidebar_style::current();
      let (icon, color) = status.status_icon_and_color(theme, StatusColorStyle::Standard);
@@ -178,7 +246,7 @@ index a6a51b3..8f97327 100644
      let badge_icon_diameter = badge_icon_size(total_size, badge_style);
      let pad = badge_padding(total_size, badge_style);
      let badge_icon = ConstrainedBox::new(icon.to_warpui_icon(WarpThemeFill::Solid(color)).finish())
-@@ -464,10 +542,13 @@ fn render_with_optional_status_badge(
+@@ -464,10 +584,13 @@ fn render_with_optional_status_badge(
          BadgeInnerShape::Circle => Radius::Percentage(50.),
          BadgeInnerShape::RoundedSquare { radius_px } => Radius::Pixels(radius_px),
      };
@@ -196,25 +264,26 @@ index a6a51b3..8f97327 100644
      let badge_with_ring = Container::new(badge)
          .with_uniform_padding(pad)
 diff --git a/app/src/ui_components/mod.rs b/app/src/ui_components/mod.rs
-index 74f4939..a195afa 100644
+index 74f4939..3a298e8 100644
 --- a/app/src/ui_components/mod.rs
 +++ b/app/src/ui_components/mod.rs
-@@ -14,7 +14,9 @@ pub mod json_tree;
+@@ -14,7 +14,10 @@ pub mod json_tree;
  pub(crate) mod menu_button;
  pub(crate) mod red_notification_dot;
  pub(crate) mod render_file_search_row;
 +pub(crate) mod sidebar_style;
  pub mod tab_selector;
  pub(crate) mod window_focus_dimming;
++pub(crate) mod working_dots;
 +pub(crate) mod working_ring;
  
  const BORDER_RADIUS: f32 = 4.;
 diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
 new file mode 100644
-index 0000000..cfdeace
+index 0000000..9e2bdac
 --- /dev/null
 +++ b/app/src/ui_components/sidebar_style.rs
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,387 @@
 +//! Look of agent rows in the vertical tabs panel. Every value can be overridden in
 +//! `sidebar_style.json` in the local config directory; the file is re-read while the app runs,
 +//! so colors, sizes and speed can be tuned without rebuilding.
@@ -281,6 +350,15 @@ index 0000000..cfdeace
 +    }
 +}
 +
++/// How a row shows that its agent is working.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum WorkingIndicator {
++    /// A ring that turns around the icon.
++    Ring,
++    /// Three dots at the right edge, which need far fewer redraws than the ring.
++    Dots,
++}
++
 +#[derive(Clone, Copy, Debug, PartialEq)]
 +pub(crate) struct HouseStyle {
 +    pub selected_background: ColorU,
@@ -290,6 +368,8 @@ index 0000000..cfdeace
 +    pub selected_group_border: ColorU,
 +    /// Logo opacity (in %) while no agent is running.
 +    pub idle_logo_opacity: u8,
++    /// Color of the folder that stands for a tab group.
++    pub folder_color: ColorU,
 +}
 +
 +#[derive(Clone, Copy, Debug, PartialEq)]
@@ -308,6 +388,8 @@ index 0000000..cfdeace
 +    pub idle_group_title_opacity: u8,
 +    /// Total size of the row icon, including the status badge.
 +    pub icon_size: f32,
++    pub working_indicator: WorkingIndicator,
++    /// Also the color of the dots.
 +    pub ring_color: ColorU,
 +    pub ring_thickness: f32,
 +    /// Space between the icon and the ring.
@@ -320,6 +402,9 @@ index 0000000..cfdeace
 +    pub ring_frame_ms: u64,
 +    /// Used instead of `ring_frame_ms` while another app has the focus.
 +    pub ring_frame_ms_unfocused: u64,
++    pub dot_size: f32,
++    /// How long one dot stays bright. The window is redrawn once per step.
++    pub dot_step_ms: u64,
 +    pub done_background: ColorU,
 +    pub done_icon: ColorU,
 +    /// Badge of an agent that waits for an answer.
@@ -352,6 +437,7 @@ index 0000000..cfdeace
 +                selected_group_background: rgb(0x463834),
 +                selected_group_border: rgb(0x664a40),
 +                idle_logo_opacity: 42,
++                folder_color: rgb(0xd97757),
 +            },
 +            gemini: HouseStyle {
 +                selected_background: rgb(0x3f537e),
@@ -359,6 +445,7 @@ index 0000000..cfdeace
 +                selected_group_background: rgb(0x353c49),
 +                selected_group_border: rgb(0x45516d),
 +                idle_logo_opacity: 42,
++                folder_color: rgb(0x6d8bd0),
 +            },
 +            grok: HouseStyle {
 +                selected_background: rgb(0x505459),
@@ -367,6 +454,7 @@ index 0000000..cfdeace
 +                selected_group_border: rgb(0x6c7279),
 +                // Its circle is nearly black, so it needs more to stay visible.
 +                idle_logo_opacity: 65,
++                folder_color: rgb(0x8f979d),
 +            },
 +            other: HouseStyle {
 +                selected_background: rgb(0x3a3e41),
@@ -374,19 +462,24 @@ index 0000000..cfdeace
 +                selected_group_background: rgb(0x33373a),
 +                selected_group_border: rgb(0x44494d),
 +                idle_logo_opacity: 42,
++                folder_color: rgb(0x8f979d),
 +            },
-+            antigravity_as_gemini: true,
++            antigravity_as_gemini: false,
 +            idle_title_opacity: 50,
 +            idle_group_title_opacity: 70,
 +            icon_size: 26.,
-+            ring_color: ColorU::new(0xe5, 0xa0, 0x1a, 0xff),
-+            ring_thickness: 2.,
++            working_indicator: WorkingIndicator::Ring,
++            ring_color: rgb(0xffc24d),
++            ring_thickness: 2.5,
 +            ring_gap: 1.5,
 +            ring_arc: 200.,
-+            ring_track_opacity: 20,
-+            ring_turn_ms: 1100,
-+            ring_frame_ms: 50,
++            ring_track_opacity: 28,
++            ring_turn_ms: 1400,
++            // Every frame redraws the whole window.
++            ring_frame_ms: 100,
 +            ring_frame_ms_unfocused: 100,
++            dot_size: 4.5,
++            dot_step_ms: 330,
 +            done_background: ColorU::new(0x57, 0xc7, 0x8a, 0xff),
 +            done_icon: ColorU::new(0x10, 0x23, 0x1a, 0xff),
 +            blocked_background: rgb(0xf5d547),
@@ -403,6 +496,7 @@ index 0000000..cfdeace
 +    selected_group_background: Option<String>,
 +    selected_group_border: Option<String>,
 +    idle_logo_opacity: Option<u8>,
++    folder_color: Option<String>,
 +}
 +
 +impl HouseFile {
@@ -419,6 +513,7 @@ index 0000000..cfdeace
 +                .idle_logo_opacity
 +                .unwrap_or(default.idle_logo_opacity)
 +                .min(100),
++            folder_color: color(self.folder_color, default.folder_color),
 +        }
 +    }
 +}
@@ -436,6 +531,8 @@ index 0000000..cfdeace
 +    idle_title_opacity: Option<u8>,
 +    idle_group_title_opacity: Option<u8>,
 +    icon_size: Option<f32>,
++    /// `ring` or `dots`.
++    working_indicator: Option<String>,
 +    ring_color: Option<String>,
 +    ring_thickness: Option<f32>,
 +    ring_gap: Option<f32>,
@@ -444,6 +541,8 @@ index 0000000..cfdeace
 +    ring_turn_ms: Option<u64>,
 +    ring_frame_ms: Option<u64>,
 +    ring_frame_ms_unfocused: Option<u64>,
++    dot_size: Option<f32>,
++    dot_step_ms: Option<u64>,
 +    done_background: Option<String>,
 +    done_icon: Option<String>,
 +    blocked_background: Option<String>,
@@ -475,6 +574,11 @@ index 0000000..cfdeace
 +                .unwrap_or(default.idle_group_title_opacity)
 +                .min(100),
 +            icon_size: size(self.icon_size, default.icon_size, 16., 40.),
++            working_indicator: match self.working_indicator.as_deref() {
++                Some("ring") => WorkingIndicator::Ring,
++                Some("dots") => WorkingIndicator::Dots,
++                _ => default.working_indicator,
++            },
 +            ring_color: color(self.ring_color, default.ring_color),
 +            ring_thickness: size(self.ring_thickness, default.ring_thickness, 0.5, 6.),
 +            ring_gap: size(self.ring_gap, default.ring_gap, 0., 6.),
@@ -495,6 +599,11 @@ index 0000000..cfdeace
 +                .ring_frame_ms_unfocused
 +                .unwrap_or(default.ring_frame_ms_unfocused)
 +                .clamp(16, 1_000),
++            dot_size: size(self.dot_size, default.dot_size, 2., 8.),
++            dot_step_ms: self
++                .dot_step_ms
++                .unwrap_or(default.dot_step_ms)
++                .clamp(100, 2_000),
 +            done_background: color(self.done_background, default.done_background),
 +            done_icon: color(self.done_icon, default.done_icon),
 +            blocked_background: color(self.blocked_background, default.blocked_background),
@@ -561,6 +670,114 @@ index 0000000..cfdeace
 +        checked_at: Instant::now(),
 +    });
 +    style
++}
+diff --git a/app/src/ui_components/working_dots.rs b/app/src/ui_components/working_dots.rs
+new file mode 100644
+index 0000000..98c60e6
+--- /dev/null
++++ b/app/src/ui_components/working_dots.rs
+@@ -0,0 +1,102 @@
++//! Three dots that light up one after another while an agent is working.
++
++use std::sync::LazyLock;
++use std::time::Duration;
++
++use instant::Instant;
++use warp_core::ui::color::coloru_with_opacity;
++use warpui::elements::{CornerRadius, Fill as ElementFill, Point, Radius};
++use warpui::event::DispatchedEvent;
++use warpui::geometry::rect::RectF;
++use warpui::geometry::vector::{Vector2F, vec2f};
++use warpui::{
++    AfterLayoutContext, AppContext, Element, EventContext, LayoutContext, PaintContext,
++    SizeConstraint,
++};
++
++use super::sidebar_style::SidebarStyle;
++
++const DOTS: u64 = 3;
++/// Opacity (in %) of the dots that are not lit.
++const DIMMED_OPACITY: u8 = 32;
++
++/// Shared by all rows, so they step together and need a single redraw per step.
++static STARTED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
++
++pub(crate) struct WorkingDots {
++    style: SidebarStyle,
++    size: Option<Vector2F>,
++    origin: Option<Point>,
++}
++
++impl WorkingDots {
++    pub(crate) fn new(style: SidebarStyle) -> Self {
++        Self {
++            style,
++            size: None,
++            origin: None,
++        }
++    }
++
++    /// Distance between the left edges of two dots.
++    fn pitch(&self) -> f32 {
++        self.style.dot_size * 1.6
++    }
++}
++
++impl Element for WorkingDots {
++    fn layout(
++        &mut self,
++        _constraint: SizeConstraint,
++        _ctx: &mut LayoutContext,
++        _app: &AppContext,
++    ) -> Vector2F {
++        let width = self.pitch() * (DOTS - 1) as f32 + self.style.dot_size;
++        let size = vec2f(width, self.style.dot_size);
++        self.size = Some(size);
++        size
++    }
++
++    fn after_layout(&mut self, _ctx: &mut AfterLayoutContext, _app: &AppContext) {}
++
++    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, _app: &AppContext) {
++        self.origin = Some(Point::from_vec2f(origin, ctx.scene.z_index()));
++        let SidebarStyle {
++            ring_color,
++            dot_size,
++            dot_step_ms,
++            ..
++        } = self.style;
++        let elapsed_ms = STARTED_AT.elapsed().as_millis() as u64;
++        let lit = elapsed_ms / dot_step_ms % DOTS;
++        for i in 0..DOTS {
++            let opacity = if i == lit { 100 } else { DIMMED_OPACITY };
++            ctx.scene
++                .draw_rect_without_hit_recording(RectF::new(
++                    origin + vec2f(self.pitch() * i as f32, 0.),
++                    vec2f(dot_size, dot_size),
++                ))
++                .with_background(ElementFill::Solid(coloru_with_opacity(ring_color, opacity)))
++                .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)));
++        }
++        // Nothing changes until the next step.
++        ctx.repaint_after(Duration::from_millis(dot_step_ms - elapsed_ms % dot_step_ms));
++    }
++
++    fn size(&self) -> Option<Vector2F> {
++        self.size
++    }
++
++    fn origin(&self) -> Option<Point> {
++        self.origin
++    }
++
++    fn dispatch_event(
++        &mut self,
++        _event: &DispatchedEvent,
++        _ctx: &mut EventContext,
++        _app: &AppContext,
++    ) -> bool {
++        false
++    }
 +}
 diff --git a/app/src/ui_components/working_ring.rs b/app/src/ui_components/working_ring.rs
 new file mode 100644
@@ -698,21 +915,39 @@ index 0000000..74b136b
 +    }
 +}
 diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
-index 9a6f0ca..ae310bb 100644
+index 9a6f0ca..da8c2ff 100644
 --- a/app/src/workspace/view/vertical_tabs.rs
 +++ b/app/src/workspace/view/vertical_tabs.rs
-@@ -70,7 +70,10 @@ use crate::terminal::view::TerminalViewState;
+@@ -41,7 +41,7 @@ use warpui::ui_components::components::{UiComponent, UiComponentStyles};
+ use warpui::ui_components::text_input::TextInput;
+ use warpui::{AppContext, EntityId, SingletonEntity, ViewHandle, WindowId};
+ 
+-use super::{render_group_member_icon_collage, select_unique_pane_kinds};
++use super::select_unique_pane_kinds;
+ use crate::FeatureFlag;
+ use crate::ai::agent::conversation::{ConversationStatus, StatusColorStyle};
+ use crate::ai::agent_management::AgentNotificationsModel;
+@@ -70,7 +70,11 @@ use crate::terminal::view::TerminalViewState;
  use crate::terminal::{CLIAgent, TerminalView};
  use crate::ui_components::agent_icon::terminal_view_agent_icon_variant;
  use crate::ui_components::buttons::combo_inner_button;
 -use crate::ui_components::icon_with_status::{IconWithStatusVariant, render_icon_with_status};
 +use crate::ui_components::icon_with_status::{
-+    IconWithStatusVariant, render_agent_logo, render_icon_with_status, render_with_working_ring,
++    IconWithStatusVariant, render_agent_logo, render_folder_icon, render_icon_with_status,
 +};
-+use crate::ui_components::sidebar_style::{self, House};
++use crate::ui_components::sidebar_style::{self, House, WorkingIndicator};
++use crate::ui_components::working_dots::WorkingDots;
  use crate::util::bindings::keybinding_name_to_display_string;
  use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
  use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
+@@ -107,7 +111,6 @@ const GROUP_ACTION_BUTTON_PADDING: f32 = 2.;
+ const GROUP_ACTION_BUTTON_GAP: f32 = 2.;
+ const ROW_CORNER_RADIUS: f32 = 4.;
+ const TAB_GROUP_MEMBER_INDENT: f32 = 12.;
+-const TAB_GROUP_ICON_SIZE: f32 = 16.;
+ const TAB_GROUP_CONTENT_INSET: f32 = 4.;
+ const BADGE_ICON_SIZE: f32 = 12.;
+ const DETAIL_SIDECAR_DEFAULT_WIDTH: f32 = 320.;
 @@ -280,13 +283,50 @@ fn render_pane_icon_with_status(
  ) -> Box<dyn Element> {
      render_icon_with_status(
@@ -765,7 +1000,21 @@ index 9a6f0ca..ae310bb 100644
  #[derive(Clone, Default)]
  struct PaneGroupStateHandles {
      group: MouseStateHandle,
-@@ -413,6 +453,7 @@ fn render_pane_row_element(
+@@ -296,12 +336,11 @@ struct PaneGroupStateHandles {
+     action_buttons: MouseStateHandle,
+ }
+ 
+-/// Hover states for a tab group's container, header, chevron, kebab, and close button.
++/// Hover states for a tab group's container, header, kebab, and close button.
+ #[derive(Clone, Default)]
+ struct TabGroupMouseStates {
+     container: MouseStateHandle,
+     header: MouseStateHandle,
+-    chevron: MouseStateHandle,
+     kebab: MouseStateHandle,
+     close: MouseStateHandle,
+ }
+@@ -413,6 +452,7 @@ fn render_pane_row_element(
          is_pinned,
          container_is_hovered,
          shortcut_hint_binding_name: _,
@@ -773,7 +1022,7 @@ index 9a6f0ca..ae310bb 100644
      } = props;
      let is_selected = is_active_tab && is_focused;
      let show_pin = FeatureFlag::PinnedTabs.is_enabled() && is_pinned && !container_is_hovered;
-@@ -424,23 +465,35 @@ fn render_pane_row_element(
+@@ -424,23 +464,35 @@ fn render_pane_row_element(
          } else {
              stack_position.corner_radius()
          };
@@ -822,7 +1071,7 @@ index 9a6f0ca..ae310bb 100644
                  internal_colors::fg_overlay_3(theme).into()
              } else {
                  ElementFill::None
-@@ -859,6 +912,8 @@ struct PaneProps<'a> {
+@@ -859,6 +911,8 @@ struct PaneProps<'a> {
      /// The pin icon is hidden when a tab is hovered.
      container_is_hovered: bool,
      shortcut_hint_binding_name: Option<&'static str>,
@@ -831,7 +1080,7 @@ index 9a6f0ca..ae310bb 100644
  }
  
  struct PaneRowState {
-@@ -2099,6 +2154,12 @@ fn render_tab_group_internal(
+@@ -2099,6 +2153,12 @@ fn render_tab_group_internal(
      let pane_group = tab.pane_group.as_ref(app);
      let pane_group_id = tab.pane_group.id();
      let visible_pane_ids = pane_group.visible_pane_ids();
@@ -844,7 +1093,7 @@ index 9a6f0ca..ae310bb 100644
      let resolved_mode = resolve_vertical_tabs_mode(app);
      let display_granularity = match resolved_mode {
          VerticalTabsResolvedMode::Panes => VerticalTabsDisplayGranularity::Panes,
-@@ -2242,7 +2303,7 @@ fn render_tab_group_internal(
+@@ -2242,7 +2302,7 @@ fn render_tab_group_internal(
                      }
                      handles[..branch_line_count].to_vec()
                  };
@@ -853,7 +1102,7 @@ index 9a6f0ca..ae310bb 100644
                      pane_group,
                      *pane_id,
                      pane_group_id,
-@@ -2272,6 +2333,9 @@ fn render_tab_group_internal(
+@@ -2272,6 +2332,9 @@ fn render_tab_group_internal(
                  ) else {
                      return Empty::new().finish();
                  };
@@ -863,7 +1112,7 @@ index 9a6f0ca..ae310bb 100644
                  rows.add_child(render_summary_tab_item(
                      pane_props,
                      summary
-@@ -2332,6 +2396,9 @@ fn render_tab_group_internal(
+@@ -2332,6 +2395,9 @@ fn render_tab_group_internal(
                  ) else {
                      continue;
                  };
@@ -873,10 +1122,12 @@ index 9a6f0ca..ae310bb 100644
                  if stack_panes_flush {
                      pane_props.stack_position = PaneRowStackPosition::Flush {
                          is_first: row_idx == 0,
-@@ -2765,6 +2832,105 @@ fn render_tab_group_header_icon_button(
+@@ -2765,14 +2831,83 @@ fn render_tab_group_header_icon_button(
      .finish()
  }
  
+-/// Renders the header row for a tab group: leading icon (chevron when expanded,
+-/// member icon collage when collapsed), title + "N tabs", and (on hover) kebab
 +/// What the agents inside a collapsed tab group are doing.
 +struct GroupAgents {
 +    /// The first agent in the group, which stands for the whole group.
@@ -948,107 +1199,84 @@ index 9a6f0ca..ae310bb 100644
 +    })
 +}
 +
-+/// The agent's icon as in its own row, with the turning ring and the badge of the whole group.
-+fn render_group_agents_icon(
-+    agents: &GroupAgents,
-+    total_size: f32,
-+    appearance: &Appearance,
-+) -> Box<dyn Element> {
-+    let theme = appearance.theme();
-+    let status = agents.badge.clone();
-+    let variant = match &agents.icon {
-+        SummaryPaneKind::CLIAgent { agent, is_ambient } => IconWithStatusVariant::CLIAgent {
-+            agent: *agent,
-+            status,
-+            is_ambient: *is_ambient,
-+        },
-+        SummaryPaneKind::OzAgent { is_ambient } => IconWithStatusVariant::OzAgent {
-+            status,
-+            is_ambient: *is_ambient,
-+        },
-+        other => return render_summary_pane_kind_icon_circle(other.clone(), total_size, appearance),
-+    };
-+    let icon = render_icon_with_status(variant, total_size, 0., theme, theme.background());
-+    if agents.is_working {
-+        render_with_working_ring(icon, total_size)
-+    } else {
-+        icon
-+    }
-+}
-+
- /// Renders the header row for a tab group: leading icon (chevron when expanded,
- /// member icon collage when collapsed), title + "N tabs", and (on hover) kebab
++/// Renders the header row for a tab group: folder icon, title + "N tabs", and (on hover) kebab
  /// + close buttons. Single-clicking outside the per-button regions toggles
-@@ -2773,6 +2939,7 @@ fn render_tab_group_header_icon_button(
- /// `collapsed_member_kinds` is the deduped list of pane kinds used to build the
- /// icon collage shown in place of the chevron when the group is collapsed.
- /// Pass `None` when the group is expanded; the chevron is rendered instead.
-+/// `collapsed_agents` replaces the collage when agents are running in a collapsed group.
+ /// collapse; double-clicking opens the inline rename editor.
+ ///
+-/// `collapsed_member_kinds` is the deduped list of pane kinds used to build the
+-/// icon collage shown in place of the chevron when the group is collapsed.
+-/// Pass `None` when the group is expanded; the chevron is rendered instead.
++/// `collapsed_agents` is what the agents of a collapsed group are doing. `None` when no agent is
++/// running, and when the group is expanded: then the agents' own rows show it.
  #[allow(clippy::too_many_arguments)]
  fn render_grouped_tabs_header(
      group: &TabGroup,
-@@ -2785,6 +2952,8 @@ fn render_grouped_tabs_header(
+@@ -2784,7 +2919,8 @@ fn render_grouped_tabs_header(
+     show_action_buttons: bool,
      is_being_renamed: bool,
      rename_editor: Option<&ViewHandle<EditorView>>,
-     collapsed_member_kinds: Option<&[SummaryPaneKind]>,
+-    collapsed_member_kinds: Option<&[SummaryPaneKind]>,
 +    collapsed_agents: Option<&GroupAgents>,
 +    house: House,
      ctx: &AppContext,
  ) -> Box<dyn Element> {
      let appearance = Appearance::as_ref(ctx);
-@@ -2795,11 +2964,26 @@ fn render_grouped_tabs_header(
+@@ -2794,34 +2930,28 @@ fn render_grouped_tabs_header(
+     let sub_text_color = theme.sub_text_color(theme.background());
      let group_id = group.id;
  
-     // Collapsed groups show the icon collage (same component as horizontal tab
+-    // Collapsed groups show the icon collage (same component as horizontal tab
 -    // groups) in place of the chevron, sized to VERTICAL_TABS_ICON_SIZE so
 -    // the 2-icon variant matches the tab Summary Pair layout exactly.
 -    let tab_group_icon = if is_collapsed {
-+    // groups) in place of the chevron. All header icons are as large as the icons of tab rows,
-+    // so the titles line up.
+-        let kinds = collapsed_member_kinds.unwrap_or(&[]);
+-        render_group_member_icon_collage(kinds, VERTICAL_TABS_ICON_SIZE, appearance)
++    // The folder is as large as the icons of tab rows, so the titles line up.
 +    let style = sidebar_style::current();
 +    let house_style = style.house(house);
-+    let icon_size = style.icon_size;
-+    let idle_logo = house
-+        .logo()
-+        .filter(|_| is_collapsed && collapsed_agents.is_none());
-+    let title_color = if idle_logo.is_some() && !is_header_selected {
++    let is_idle = is_collapsed && collapsed_agents.is_none();
++    let title_color = if is_idle && !is_header_selected {
 +        main_text_color.with_opacity(style.idle_group_title_opacity)
-+    } else {
-+        main_text_color
-+    };
-+    let tab_group_icon = if let Some(agents) = collapsed_agents {
-+        render_group_agents_icon(agents, icon_size, appearance)
-+    } else if let Some(logo) = idle_logo {
-+        render_agent_logo(logo, icon_size, house_style.idle_logo_opacity)
-+    } else if is_collapsed {
-         let kinds = collapsed_member_kinds.unwrap_or(&[]);
--        render_group_member_icon_collage(kinds, VERTICAL_TABS_ICON_SIZE, appearance)
-+        render_group_member_icon_collage(kinds, icon_size, appearance)
      } else {
-         let chevron_button = render_tab_group_header_icon_button(
-             WarpIcon::ChevronDown,
-@@ -2809,8 +2993,7 @@ fn render_grouped_tabs_header(
-             mouse_states.chevron.clone(),
-             Some(WorkspaceAction::ToggleTabGroupCollapsed(group_id)),
-         );
+-        let chevron_button = render_tab_group_header_icon_button(
+-            WarpIcon::ChevronDown,
+-            TAB_GROUP_ICON_SIZE,
+-            main_text_color,
+-            internal_colors::fg_overlay_2(theme),
+-            mouse_states.chevron.clone(),
+-            Some(WorkspaceAction::ToggleTabGroupCollapsed(group_id)),
+-        );
 -        // Center the chevron in a `VERTICAL_TABS_ICON_SIZE` slot so the
 -        // title aligns with member rows.
-+        // Center the chevron in an icon-sized slot so the title aligns with member rows.
-         Flex::row()
-             .with_main_axis_size(MainAxisSize::Max)
-             .with_main_axis_alignment(MainAxisAlignment::Center)
-@@ -2819,8 +3002,8 @@ fn render_grouped_tabs_header(
-             .finish()
+-        Flex::row()
+-            .with_main_axis_size(MainAxisSize::Max)
+-            .with_main_axis_alignment(MainAxisAlignment::Center)
+-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+-            .with_child(chevron_button)
+-            .finish()
++        main_text_color
      };
-     let tab_group_icon = ConstrainedBox::new(tab_group_icon)
+-    let tab_group_icon = ConstrainedBox::new(tab_group_icon)
 -        .with_width(VERTICAL_TABS_ICON_SIZE)
 -        .with_height(VERTICAL_TABS_ICON_SIZE)
-+        .with_width(icon_size)
-+        .with_height(icon_size)
-         .finish();
+-        .finish();
++    let folder_color = if is_idle {
++        coloru_with_opacity(house_style.folder_color, house_style.idle_logo_opacity)
++    } else {
++        house_style.folder_color
++    };
++    let tab_group_icon = render_folder_icon(
++        !is_collapsed,
++        folder_color,
++        collapsed_agents.is_some_and(|agents| agents.is_working),
++        collapsed_agents.and_then(|agents| agents.badge.as_ref()),
++        style.icon_size,
++        theme,
++    );
  
      let title_element: Box<dyn Element> =
-@@ -2831,13 +3014,20 @@ fn render_grouped_tabs_header(
+         if let Some(editor) = rename_editor.filter(|_| is_being_renamed) {
+@@ -2831,13 +2961,21 @@ fn render_grouped_tabs_header(
              let highlight_indices = group_name_highlight_indices(&title_text, search_query);
              Text::new_inline(title_text, font_family, 12.)
                  .with_clip(ClipConfig::ellipsis())
@@ -1063,6 +1291,7 @@ index 9a6f0ca..ae310bb 100644
 +    let title_element = render_row_title_line(
 +        title_element,
 +        false,
++        !show_action_buttons && collapsed_agents.is_some_and(|agents| agents.is_working),
 +        !show_action_buttons && collapsed_agents.is_some_and(|agents| agents.has_unread_activity),
 +        None,
 +        theme,
@@ -1070,7 +1299,7 @@ index 9a6f0ca..ae310bb 100644
      let subtitle_text = if member_count == 1 {
          "1 tab".to_string()
      } else {
-@@ -2917,8 +3107,12 @@ fn render_grouped_tabs_header(
+@@ -2917,8 +3055,12 @@ fn render_grouped_tabs_header(
          .resolve(None)
          .map(|c| c.to_ansi_color(&theme.terminal_colors().normal).into());
  
@@ -1084,7 +1313,7 @@ index 9a6f0ca..ae310bb 100644
              internal_colors::fg_overlay_3(theme)
          } else {
              WarpThemeFill::Solid(ColorU::transparent_black())
-@@ -2927,7 +3121,10 @@ fn render_grouped_tabs_header(
+@@ -2927,7 +3069,10 @@ fn render_grouped_tabs_header(
              .with_padding(Padding::uniform(GROUP_HORIZONTAL_PADDING))
              .with_corner_radius(CornerRadius::with_all(Radius::Pixels(ROW_CORNER_RADIUS)))
              .with_border(Border::all(1.).with_border_fill(border_fill));
@@ -1096,33 +1325,96 @@ index 9a6f0ca..ae310bb 100644
              // Colored group: the group container paints the idle color behind the
              // header, so only tint on hover/selected. Painting the idle color
              // here too would double-tint and make the header look a shade lighter
-@@ -3052,6 +3249,16 @@ fn render_grouped_tab_container(
-         // rendered then, so this skips the per-tab pane walk when expanded.
-         let collapsed_member_kinds =
-             is_collapsed.then(|| workspace.compute_group_member_kinds(group.id, app));
-+        let collapsed_agents = is_collapsed
-+            .then(|| group_agents(workspace, members, app))
-+            .flatten();
+@@ -3048,10 +3193,15 @@ fn render_grouped_tab_container(
+             .current_workspace_state
+             .is_tab_group_being_renamed(group.id);
+         let rename_editor = is_being_renamed.then(|| workspace.tab_group_rename_editor.clone());
+-        // Compute member kinds only when collapsed — the collage is only
+-        // rendered then, so this skips the per-tab pane walk when expanded.
+-        let collapsed_member_kinds =
+-            is_collapsed.then(|| workspace.compute_group_member_kinds(group.id, app));
++        let agents = group_agents(workspace, members, app);
 +        let house = match group.name.as_deref().map(House::of_group_name) {
 +            Some(house) if house != House::Other => house,
-+            _ => match collapsed_agents.as_ref().map(|agents| &agents.icon) {
++            _ => match agents.as_ref().map(|agents| &agents.icon) {
 +                Some(SummaryPaneKind::CLIAgent { agent, .. }) => House::of_agent(*agent),
 +                _ => House::Other,
 +            },
 +        };
++        let collapsed_agents = agents.filter(|_| is_collapsed);
          let header = render_grouped_tabs_header(
              &group,
              &state.search_query,
-@@ -3063,6 +3270,8 @@ fn render_grouped_tab_container(
+@@ -3062,7 +3212,8 @@ fn render_grouped_tab_container(
+             hover_state.is_hovered(),
              is_being_renamed,
              rename_editor.as_ref(),
-             collapsed_member_kinds.as_deref(),
+-            collapsed_member_kinds.as_deref(),
 +            collapsed_agents.as_ref(),
 +            house,
              app,
          );
          // While a pane is being dragged, the group header is a drop zone for the
-@@ -3533,10 +3742,7 @@ fn render_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn Element> {
+@@ -3407,6 +3558,25 @@ fn resolve_icon_with_status_variant(
+     }
+ }
+ 
++fn is_agent_working(typed: &TypedPane<'_>, app: &AppContext) -> bool {
++    let TypedPane::Terminal(terminal_pane) = typed else {
++        return false;
++    };
++    let terminal_view = terminal_pane.terminal_view(app);
++    matches!(
++        terminal_view_agent_icon_variant(terminal_view.as_ref(app), app),
++        Some(
++            IconWithStatusVariant::OzAgent {
++                status: Some(ConversationStatus::InProgress),
++                ..
++            } | IconWithStatusVariant::CLIAgent {
++                status: Some(ConversationStatus::InProgress),
++                ..
++            }
++        )
++    )
++}
++
+ fn has_unread_activity(typed: &TypedPane<'_>, app: &AppContext) -> bool {
+     let TypedPane::Terminal(terminal_pane) = typed else {
+         return false;
+@@ -3487,16 +3657,19 @@ fn render_shortcut_hint(label: &str, appearance: &Appearance) -> Box<dyn Element
+ }
+ 
+ /// Row title line with its trailing indicators — the synchronized-inputs link
+-/// icon followed by the unread-activity dot — pinned to the right edge. Returns
+-/// `title` untouched when the row has no indicator to show.
++/// icon, the dots of a working agent and the unread-activity dot — pinned to the right edge.
++/// Returns `title` untouched when the row has no indicator to show.
+ fn render_row_title_line(
+     title: Box<dyn Element>,
+     shows_synced_inputs: bool,
++    is_agent_working: bool,
+     shows_activity_indicator: bool,
+     shortcut_hint: Option<Box<dyn Element>>,
+     theme: &WarpTheme,
+ ) -> Box<dyn Element> {
+-    if !shows_synced_inputs && !shows_activity_indicator && shortcut_hint.is_none() {
++    let style = sidebar_style::current();
++    let shows_dots = is_agent_working && style.working_indicator == WorkingIndicator::Dots;
++    if !shows_synced_inputs && !shows_dots && !shows_activity_indicator && shortcut_hint.is_none() {
+         return title;
+     }
+ 
+@@ -3507,6 +3680,9 @@ fn render_row_title_line(
+     if shows_synced_inputs {
+         indicators.add_child(render_synced_inputs_indicator());
+     }
++    if shows_dots {
++        indicators.add_child(WorkingDots::new(style).finish());
++    }
+     if shows_activity_indicator {
+         indicators.add_child(render_title_indicator(theme));
+     }
+@@ -3533,10 +3709,7 @@ fn render_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn Element> {
      let theme = appearance.theme();
      let font_family = appearance.ui_font_family();
  
@@ -1134,7 +1426,7 @@ index 9a6f0ca..ae310bb 100644
  
      // Top-align the icon when there are multiple lines of content so it sits next to
      // the first line; center it for single-line rows (Settings, Notebook with no subtitle, etc.).
-@@ -3958,7 +4164,9 @@ impl<'a> PaneProps<'a> {
+@@ -3958,7 +4131,9 @@ impl<'a> PaneProps<'a> {
              pane_configuration.title_secondary().trim(),
          );
  
@@ -1144,7 +1436,15 @@ index 9a6f0ca..ae310bb 100644
              pane_id,
              pane_group_id,
              is_active_tab,
-@@ -4863,10 +5071,7 @@ fn render_summary_tab_item(
+@@ -4651,6 +4826,7 @@ fn render_terminal_row_content(
+     let first_line_element = render_row_title_line(
+         first_line,
+         row_shows_synced_inputs_indicator(props, app),
++        is_agent_working(&props.typed, app),
+         has_unread_activity(&props.typed, app),
+         shortcut_hint_label(props, app).map(|label| render_shortcut_hint(&label, appearance)),
+         theme,
+@@ -4863,10 +5039,7 @@ fn render_summary_tab_item(
      let icon = summary_pane_kind_icons
          .map(|icons| render_summary_pane_kind_icons(icons, VERTICAL_TABS_ICON_SIZE, appearance))
          .unwrap_or_else(|| {
@@ -1156,7 +1456,18 @@ index 9a6f0ca..ae310bb 100644
          });
  
      let mut text_col = Flex::column()
-@@ -7374,19 +7579,34 @@ pub(super) fn render_detail_sidecar(
+@@ -4942,6 +5115,10 @@ fn render_summary_tab_item(
+     text_col.add_child(render_row_title_line(
+         title_region.finish(),
+         row_shows_synced_inputs_indicator(&props, app),
++        summary
++            .primary_labels
++            .iter()
++            .any(|label| matches!(label.status, Some(ConversationStatus::InProgress))),
+         summary.has_unread_activity,
+         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
+         theme,
+@@ -7374,19 +7551,34 @@ pub(super) fn render_detail_sidecar(
      })
  }
  
@@ -1195,3 +1506,11 @@ index 9a6f0ca..ae310bb 100644
  
      let primary_info = *TabSettings::as_ref(app).vertical_tabs_primary_info.value();
      let compact_subtitle = resolve_compact_subtitle(
+@@ -7530,6 +7722,7 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+     let title_row = render_row_title_line(
+         title_element,
+         row_shows_synced_inputs_indicator(&props, app),
++        is_agent_working(&props.typed, app),
+         has_indicator,
+         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
+         theme,

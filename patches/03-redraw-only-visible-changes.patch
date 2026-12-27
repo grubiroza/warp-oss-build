@@ -1,0 +1,278 @@
+diff --git a/crates/warpui_core/src/core/app.rs b/crates/warpui_core/src/core/app.rs
+index 362647a..595c0fb 100644
+--- a/crates/warpui_core/src/core/app.rs
++++ b/crates/warpui_core/src/core/app.rs
+@@ -663,6 +663,8 @@ pub struct AppContext {
+     /// The map key is the timer id returned by EventContext.notify_after
+     notify_tasks: HashMap<TaskId, ForegroundTask>,
+     repaint_tasks: HashMap<TaskId, RepaintTask>,
++    /// When the latest scene of a window has to be painted again, if it is animated.
++    next_repaints: HashMap<WindowId, Instant>,
+ 
+     /// A channel used in tests that receives messages whenever a task
+     /// completes.
+@@ -824,6 +826,7 @@ impl AppContext {
+             task_callbacks: Default::default(),
+             notify_tasks: Default::default(),
+             repaint_tasks: Default::default(),
++            next_repaints: Default::default(),
+             spawned_futures: Default::default(),
+             #[cfg(test)]
+             task_done: async_channel::unbounded(),
+@@ -1047,6 +1050,31 @@ impl AppContext {
+         invalidations
+     }
+ 
++    /// Whether the pending invalidations can change what the window shows. Otherwise they stay
++    /// pending until the next frame, so output in a background tab does not redraw the window.
++    fn needs_redraw(&self, window_id: WindowId) -> bool {
++        let Some(presenter) = self.presenters.get(&window_id) else {
++            return true;
++        };
++        // Already borrowed while it builds a scene.
++        let Ok(presenter) = presenter.try_borrow() else {
++            return true;
++        };
++        self.window_invalidations
++            .get(&window_id)
++            .is_some_and(|invalidation| {
++                invalidation.redraw_requested
++                    || invalidation
++                        .updated
++                        .iter()
++                        .chain(&invalidation.removed)
++                        .any(|view_id| presenter.is_view_on_screen(*view_id))
++            })
++            || autotracking::has_invalidation(window_id, |view_id| {
++                presenter.is_view_on_screen(view_id)
++            })
++    }
++
+     fn invalidate_all_views_for_window(&mut self, window_id: WindowId) {
+         let Some(window) = self.windows.get(&window_id) else {
+             return;
+@@ -2677,6 +2705,9 @@ impl AppContext {
+             }
+             Ok(_) => {
+                 self.on_window_invalidated(window_id, move |window_id, ctx| {
++                    if !ctx.needs_redraw(window_id) {
++                        return;
++                    }
+                     if let Some(window) = ctx.windows().platform_window(window_id) {
+                         // All we need to do when a window is invalidated is
+                         // request from the OS that it be redrawn.  We'll do all
+@@ -2766,6 +2797,7 @@ impl AppContext {
+         self.drop_window_presentation(window_id);
+         self.invalidation_callbacks.remove(&window_id);
+         self.window_invalidations.remove(&window_id);
++        self.next_repaints.remove(&window_id);
+         self.last_observed_active_cursor_positions
+             .remove(&window_id);
+         self.view_parents.remove(&window_id);
+@@ -3602,8 +3634,22 @@ impl AppContext {
+         }
+     }
+ 
++    /// Records when the scene that was just built has to be painted again and starts a timer.
++    /// Replaces what earlier scenes of the window asked for.
++    pub(crate) fn set_next_repaint(&mut self, window_id: WindowId, repaint_at: Option<Instant>) {
++        match repaint_at {
++            Some(repaint_at) => {
++                self.next_repaints.insert(window_id, repaint_at);
++                self.manage_delayed_repaint_timers(window_id, repaint_at);
++            }
++            None => {
++                self.next_repaints.remove(&window_id);
++            }
++        }
++    }
++
+     /// Schedules an asynchronous task for each delayed notify. Removes any existing notify jobs that've been cancelled.
+-    pub fn manage_delayed_repaint_timers(&mut self, window_id: WindowId, repaint_at: Instant) {
++    fn manage_delayed_repaint_timers(&mut self, window_id: WindowId, repaint_at: Instant) {
+         // Avoid creating new timers if a timer with a closer repaint time for
+         // the same window already exists.
+         if self.repaint_tasks.iter().any(|(_, task)| {
+@@ -3623,11 +3669,21 @@ impl AppContext {
+ 
+                 // If the timer is no longer in repaint_tasks, it was cancelled.
+                 if app.repaint_tasks.remove(&task_id).is_some() {
+-                    app.window_invalidations
+-                        .entry(window_id)
+-                        .or_default()
+-                        .redraw_requested = true;
+-                    app.update_windows();
++                    match app.next_repaints.get(&window_id).copied() {
++                        // The window was painted in the meantime and is not due yet.
++                        Some(next) if next > Instant::now() => {
++                            app.manage_delayed_repaint_timers(window_id, next);
++                        }
++                        Some(_) => {
++                            app.window_invalidations
++                                .entry(window_id)
++                                .or_default()
++                                .redraw_requested = true;
++                            app.update_windows();
++                        }
++                        // The latest scene is not animated.
++                        None => {}
++                    }
+                 }
+             }
+         });
+diff --git a/crates/warpui_core/src/core/autotracking/mod.rs b/crates/warpui_core/src/core/autotracking/mod.rs
+index 8c36090..c8a92f4 100644
+--- a/crates/warpui_core/src/core/autotracking/mod.rs
++++ b/crates/warpui_core/src/core/autotracking/mod.rs
+@@ -204,6 +204,16 @@ pub(super) fn windows_with_invalidations() -> Vec<WindowId> {
+     })
+ }
+ 
++/// Whether the Autotracking system invalidated a view in the window that matches the predicate.
++pub(super) fn has_invalidation(window_id: WindowId, predicate: impl Fn(EntityId) -> bool) -> bool {
++    with_cache(|cache| {
++        cache
++            .invalidations
++            .iter()
++            .any(|view| view.window_id == window_id && predicate(view.view_id))
++    })
++}
++
+ /// Retrieves any invalidations for the given window caused by the Autotracking
+ /// system.
+ ///
+diff --git a/crates/warpui_core/src/core/mod_tests.rs b/crates/warpui_core/src/core/mod_tests.rs
+index 8536fc4..4d20398 100644
+--- a/crates/warpui_core/src/core/mod_tests.rs
++++ b/crates/warpui_core/src/core/mod_tests.rs
+@@ -1942,6 +1942,78 @@ fn test_ui_and_window_updates() {
+     });
+ }
+ 
++#[test]
++fn test_view_outside_of_the_frame_waits_for_the_next_redraw() {
++    struct Leaf;
++
++    impl Entity for Leaf {
++        type Event = ();
++    }
++
++    impl View for Leaf {
++        fn render(&self, _: &AppContext) -> Box<dyn Element> {
++            Empty::new().finish()
++        }
++
++        fn ui_name() -> &'static str {
++            "Leaf"
++        }
++    }
++
++    struct Tabs {
++        tabs: Vec<ViewHandle<Leaf>>,
++        active: usize,
++    }
++
++    impl Entity for Tabs {
++        type Event = ();
++    }
++
++    impl View for Tabs {
++        fn render(&self, _: &AppContext) -> Box<dyn Element> {
++            ChildView::new(&self.tabs[self.active]).finish()
++        }
++
++        fn ui_name() -> &'static str {
++            "Tabs"
++        }
++    }
++
++    impl TypedActionView for Tabs {
++        type Action = ();
++    }
++
++    App::test((), |mut app| async move {
++        let app = &mut app;
++        let (window_id, root) = app.add_window(WindowStyle::NotStealFocus, |ctx| Tabs {
++            tabs: vec![ctx.add_view(|_| Leaf), ctx.add_view(|_| Leaf)],
++            active: 0,
++        });
++        let first = root.read(app, |root, _| root.tabs[0].clone());
++        let second = root.read(app, |root, _| root.tabs[1].clone());
++        root.update(app, |_, ctx| ctx.notify());
++        assert!(!app.has_window_invalidations(window_id));
++
++        // A redraw takes all invalidations, so a pending one means that there was no redraw.
++        second.update(app, |_, ctx| ctx.notify());
++        assert!(app.has_window_invalidations(window_id));
++        first.update(app, |_, ctx| ctx.notify());
++        assert!(!app.has_window_invalidations(window_id));
++
++        // After switching tabs it is the other way around.
++        second.update(app, |_, ctx| ctx.notify());
++        root.update(app, |root, ctx| {
++            root.active = 1;
++            ctx.notify();
++        });
++        assert!(!app.has_window_invalidations(window_id));
++        second.update(app, |_, ctx| ctx.notify());
++        assert!(!app.has_window_invalidations(window_id));
++        first.update(app, |_, ctx| ctx.notify());
++        assert!(app.has_window_invalidations(window_id));
++    });
++}
++
+ #[test]
+ fn test_finish_pending_tasks() {
+     struct View;
+diff --git a/crates/warpui_core/src/presenter.rs b/crates/warpui_core/src/presenter.rs
+index 95a34f6..5cc4d1f 100644
+--- a/crates/warpui_core/src/presenter.rs
++++ b/crates/warpui_core/src/presenter.rs
+@@ -34,6 +34,8 @@ pub struct Presenter {
+     text_layout_cache: LayoutCache,
+     position_cache: PositionCache,
+     highlighted_view: Option<EntityId>,
++    /// The views that were laid out in the last frame.
++    views_in_frame: EntityIdSet,
+ }
+ 
+ pub struct LayoutContext<'a> {
+@@ -312,9 +314,18 @@ impl Presenter {
+             text_layout_cache: LayoutCache::new(),
+             position_cache: PositionCache::default(),
+             highlighted_view: None,
++            views_in_frame: EntityIdSet::default(),
+         }
+     }
+ 
++    /// Whether a change in the view can change what the window shows. False for views that are
++    /// rendered but were not part of the last frame, such as terminals in background tabs.
++    pub(crate) fn is_view_on_screen(&self, view_id: EntityId) -> bool {
++        self.frame_count == 0
++            || self.views_in_frame.contains(&view_id)
++            || !self.rendered_views.contains_key(&view_id)
++    }
++
+     pub fn invalidate(&mut self, invalidation: WindowInvalidation, app: &AppContext) {
+         // Don't try to update views that were also removed
+         for &view_id in invalidation.updated.difference(&invalidation.removed) {
+@@ -352,6 +363,8 @@ impl Presenter {
+         // (Reported as a batch because the layout walk itself only has `&AppContext`.)
+         let mut view_embeddings = EntityIdMap::default();
+         self.layout(zoomed_window_size, &mut view_embeddings, ctx);
++        self.views_in_frame = view_embeddings.keys().copied().collect();
++        self.views_in_frame.extend(ctx.root_view_id(self.window_id));
+         ctx.report_view_embeddings(self.window_id, view_embeddings);
+         // In theory, after_layout would be a good place for Elements to update app state with the
+         // results of layout (for example, if a View stored the heights of its children to
+@@ -368,9 +381,7 @@ impl Presenter {
+             ctx,
+         );
+         // After paint, collect a delayed repaint if it exists and start the timer.
+-        if let Some(repaint_at) = repaint_at {
+-            ctx.manage_delayed_repaint_timers(self.window_id, repaint_at);
+-        }
++        ctx.set_next_repaint(self.window_id, repaint_at);
+         ctx.manage_pending_assets(self.window_id, pending_assets);
+         let scene = Rc::new(scene);
+         self.scene = Some(scene.clone());
