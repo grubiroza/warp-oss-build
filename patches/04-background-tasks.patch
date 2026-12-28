@@ -1,44 +1,49 @@
 diff --git a/app/src/terminal/cli_agent_sessions/event/mod.rs b/app/src/terminal/cli_agent_sessions/event/mod.rs
-index 6a435c3..cc2af85 100644
+index 6a435c3..84a9031 100644
 --- a/app/src/terminal/cli_agent_sessions/event/mod.rs
 +++ b/app/src/terminal/cli_agent_sessions/event/mod.rs
-@@ -52,6 +52,9 @@ pub struct CLIAgentEventPayload {
+@@ -52,6 +52,11 @@ pub struct CLIAgentEventPayload {
      /// wakes the agent again when any of them completes or fires, so a stop with pending work is
      /// a pause, not the end of the session. `None` when the plugin predates this field.
      pub pending_background_work_count: Option<u32>,
 +    /// The part of `pending_background_work_count` that is running right now, without the
 +    /// scheduled wakeups.
 +    pub background_task_count: Option<u32>,
++    /// The scheduled wakeups in `pending_background_work_count`.
++    pub session_cron_count: Option<u32>,
  }
  
  impl CLIAgentEventPayload {
 diff --git a/app/src/terminal/cli_agent_sessions/event/v1.rs b/app/src/terminal/cli_agent_sessions/event/v1.rs
-index f8d9142..f33d63a 100644
+index f8d9142..67bae79 100644
 --- a/app/src/terminal/cli_agent_sessions/event/v1.rs
 +++ b/app/src/terminal/cli_agent_sessions/event/v1.rs
-@@ -61,6 +61,7 @@ pub(super) fn parse(body: &str) -> Option<CLIAgentEvent> {
+@@ -61,6 +61,8 @@ pub(super) fn parse(body: &str) -> Option<CLIAgentEvent> {
              plugin_version: raw.plugin_version,
              error_type: raw.error_type,
              pending_background_work_count,
 +            background_task_count: raw.background_task_count,
++            session_cron_count: raw.session_cron_count,
          },
          source: CLIAgentEventSource::RichPlugin,
      })
 diff --git a/app/src/terminal/cli_agent_sessions/mod.rs b/app/src/terminal/cli_agent_sessions/mod.rs
-index 0d2f439..de8d32a 100644
+index 0d2f439..602291b 100644
 --- a/app/src/terminal/cli_agent_sessions/mod.rs
 +++ b/app/src/terminal/cli_agent_sessions/mod.rs
-@@ -76,6 +76,9 @@ pub struct CLIAgentSessionContext {
+@@ -76,6 +76,11 @@ pub struct CLIAgentSessionContext {
      pub summary: Option<String>,
      pub query: Option<String>,
      pub response: Option<String>,
 +    /// Whether the agent has answered but left tasks running in the background. It wakes itself
 +    /// with a new prompt when they finish. Scheduled wakeups alone do not count.
 +    pub has_background_tasks: bool,
++    /// Whether the agent will wake itself at a scheduled time.
++    pub has_schedule: bool,
  }
  
  /// State of the rich input editor for composing a prompt to send to a CLI agent.
-@@ -235,6 +238,7 @@ impl CLIAgentSession {
+@@ -235,6 +240,7 @@ impl CLIAgentSession {
              CLIAgentEventType::PromptSubmit => {
                  self.session_context.query = event.payload.query.clone();
                  self.session_context.response = None;
@@ -46,7 +51,7 @@ index 0d2f439..de8d32a 100644
                  self.clear_permission_scoped_state();
                  CLIAgentSessionStatus::InProgress
              }
-@@ -249,6 +253,10 @@ impl CLIAgentSession {
+@@ -249,6 +255,14 @@ impl CLIAgentSession {
                  self.session_context.query = event.payload.query.clone();
                  self.session_context.response = event.payload.response.clone();
                  self.clear_permission_scoped_state();
@@ -54,10 +59,14 @@ index 0d2f439..de8d32a 100644
 +                    .payload
 +                    .background_task_count
 +                    .is_some_and(|count| count > 0);
++                self.session_context.has_schedule = event
++                    .payload
++                    .session_cron_count
++                    .is_some_and(|count| count > 0);
                  // The answer is ready even if background work or a schedule may wake the agent
                  // again later; otherwise an agent with a standing schedule never looks done.
                  CLIAgentSessionStatus::Success
-@@ -299,6 +307,7 @@ impl CLIAgentSession {
+@@ -299,6 +313,7 @@ impl CLIAgentSession {
              CLIAgentEventType::IdlePrompt => return None,
              CLIAgentEventType::SessionStart => {
                  self.plugin_version = event.payload.plugin_version.clone();
@@ -66,10 +75,10 @@ index 0d2f439..de8d32a 100644
                  if self.session_context.query.is_none() {
                      self.status = CLIAgentSessionStatus::Success;
 diff --git a/app/src/terminal/cli_agent_sessions/mod_tests.rs b/app/src/terminal/cli_agent_sessions/mod_tests.rs
-index 914132f..a952f8e 100644
+index 914132f..643a69a 100644
 --- a/app/src/terminal/cli_agent_sessions/mod_tests.rs
 +++ b/app/src/terminal/cli_agent_sessions/mod_tests.rs
-@@ -852,20 +852,35 @@ fn needs_input_is_ignored_in_the_desktop_app() {
+@@ -852,20 +852,41 @@ fn needs_input_is_ignored_in_the_desktop_app() {
  }
  
  #[test]
@@ -89,6 +98,7 @@ index 914132f..a952f8e 100644
  
 -    assert_eq!(session.status, CLIAgentSessionStatus::InProgress);
 +    assert!(session.session_context.has_background_tasks);
++    assert!(session.session_context.has_schedule);
      assert_eq!(
          session.session_context.response.as_deref(),
          Some("Build started in the background.")
@@ -105,110 +115,280 @@ index 914132f..a952f8e 100644
 +    let mut session = cli_agent_session(CLIAgentSessionStatus::InProgress, true);
 +    session.apply_event(&parse_event(Some("warp://cli-agent"), body).unwrap());
 +    assert!(!session.session_context.has_background_tasks);
++    assert!(session.session_context.has_schedule);
++
++    let body = r#"{"v":1,"agent":"claude","event":"stop","background_task_count":0,"session_cron_count":0}"#;
++    session.apply_event(&parse_event(Some("warp://cli-agent"), body).unwrap());
++    assert!(!session.session_context.has_schedule);
  }
  
  #[test]
 diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
-index 9e2bdac..2d4315a 100644
+index 9e2bdac..1bec507 100644
 --- a/app/src/ui_components/sidebar_style.rs
 +++ b/app/src/ui_components/sidebar_style.rs
-@@ -182,7 +182,7 @@ impl Default for SidebarStyle {
+@@ -73,6 +73,16 @@ pub(crate) enum WorkingIndicator {
+     Dots,
+ }
+ 
++/// How a row shows that its agent is done but will wake itself at a scheduled time.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ScheduledIndicator {
++    /// A small clock that does not move.
++    Clock,
++    /// The same dots as for a working agent.
++    Dots,
++    Hidden,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub(crate) struct HouseStyle {
+     pub selected_background: ColorU,
+@@ -103,6 +113,7 @@ pub(crate) struct SidebarStyle {
+     /// Total size of the row icon, including the status badge.
+     pub icon_size: f32,
+     pub working_indicator: WorkingIndicator,
++    pub scheduled_indicator: ScheduledIndicator,
+     /// Also the color of the dots.
+     pub ring_color: ColorU,
+     pub ring_thickness: f32,
+@@ -182,7 +193,8 @@ impl Default for SidebarStyle {
              idle_title_opacity: 50,
              idle_group_title_opacity: 70,
              icon_size: 26.,
 -            working_indicator: WorkingIndicator::Ring,
 +            working_indicator: WorkingIndicator::Dots,
++            scheduled_indicator: ScheduledIndicator::Clock,
              ring_color: rgb(0xffc24d),
              ring_thickness: 2.5,
              ring_gap: 1.5,
+@@ -247,6 +259,8 @@ struct StyleFile {
+     icon_size: Option<f32>,
+     /// `ring` or `dots`.
+     working_indicator: Option<String>,
++    /// `clock`, `dots` or `hidden`.
++    scheduled_indicator: Option<String>,
+     ring_color: Option<String>,
+     ring_thickness: Option<f32>,
+     ring_gap: Option<f32>,
+@@ -293,6 +307,12 @@ impl StyleFile {
+                 Some("dots") => WorkingIndicator::Dots,
+                 _ => default.working_indicator,
+             },
++            scheduled_indicator: match self.scheduled_indicator.as_deref() {
++                Some("clock") => ScheduledIndicator::Clock,
++                Some("dots") => ScheduledIndicator::Dots,
++                Some("hidden") => ScheduledIndicator::Hidden,
++                _ => default.scheduled_indicator,
++            },
+             ring_color: color(self.ring_color, default.ring_color),
+             ring_thickness: size(self.ring_thickness, default.ring_thickness, 0.5, 6.),
+             ring_gap: size(self.ring_gap, default.ring_gap, 0., 6.),
 diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
-index da8c2ff..679e4f0 100644
+index da8c2ff..87e05d9 100644
 --- a/app/src/workspace/view/vertical_tabs.rs
 +++ b/app/src/workspace/view/vertical_tabs.rs
-@@ -2836,6 +2836,7 @@ struct GroupAgents {
+@@ -73,7 +73,9 @@ use crate::ui_components::buttons::combo_inner_button;
+ use crate::ui_components::icon_with_status::{
+     IconWithStatusVariant, render_agent_logo, render_folder_icon, render_icon_with_status,
+ };
+-use crate::ui_components::sidebar_style::{self, House, WorkingIndicator};
++use crate::ui_components::sidebar_style::{
++    self, House, ScheduledIndicator, WorkingIndicator,
++};
+ use crate::ui_components::working_dots::WorkingDots;
+ use crate::util::bindings::keybinding_name_to_display_string;
+ use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
+@@ -2836,6 +2838,7 @@ struct GroupAgents {
      /// The first agent in the group, which stands for the whole group.
      icon: SummaryPaneKind,
      is_working: bool,
-+    has_background_tasks: bool,
++    activity: AgentActivity,
      badge: Option<ConversationStatus>,
      has_unread_activity: bool,
  }
-@@ -2849,6 +2850,7 @@ fn group_agents(
+@@ -2849,6 +2852,7 @@ fn group_agents(
      let mut icon = None;
      let mut statuses = Vec::new();
      let mut has_unread_activity = false;
-+    let mut has_background_tasks = false;
++    let mut activity = AgentActivity::Idle;
      for (tab_index, _) in members {
          let pane_group = workspace.tabs[*tab_index].pane_group.as_ref(app);
          for pane_id in pane_group.visible_pane_ids() {
-@@ -2873,6 +2875,7 @@ fn group_agents(
+@@ -2873,6 +2877,7 @@ fn group_agents(
              statuses.extend(status);
              has_unread_activity |=
                  has_unread_activity_for_terminal_view(terminal_view.id(), app);
-+            has_background_tasks |= has_background_tasks_for_terminal_view(terminal_view.id(), app);
++            activity = activity.max(activity_between_answers(terminal_view.id(), app));
          }
      }
  
-@@ -2897,6 +2900,7 @@ fn group_agents(
+@@ -2897,6 +2902,11 @@ fn group_agents(
      Some(GroupAgents {
          icon: icon?,
          is_working,
-+        has_background_tasks,
++        activity: if is_working {
++            AgentActivity::Working
++        } else {
++            activity
++        },
          badge,
          has_unread_activity,
      })
-@@ -2971,7 +2975,9 @@ fn render_grouped_tabs_header(
+@@ -2971,7 +2981,9 @@ fn render_grouped_tabs_header(
      let title_element = render_row_title_line(
          title_element,
          false,
 -        !show_action_buttons && collapsed_agents.is_some_and(|agents| agents.is_working),
-+        !show_action_buttons
-+            && collapsed_agents
-+                .is_some_and(|agents| agents.is_working || agents.has_background_tasks),
++        collapsed_agents
++            .filter(|_| !show_action_buttons)
++            .map_or(AgentActivity::Idle, |agents| agents.activity),
          !show_action_buttons && collapsed_agents.is_some_and(|agents| agents.has_unread_activity),
          None,
          theme,
-@@ -3558,23 +3564,32 @@ fn resolve_icon_with_status_variant(
+@@ -3558,23 +3570,47 @@ fn resolve_icon_with_status_variant(
      }
  }
  
-+fn has_background_tasks_for_terminal_view(terminal_view_id: EntityId, app: &AppContext) -> bool {
-+    CLIAgentSessionsModel::as_ref(app)
-+        .session(terminal_view_id)
-+        .is_some_and(|session| session.session_context.has_background_tasks)
+-fn is_agent_working(typed: &TypedPane<'_>, app: &AppContext) -> bool {
++/// What the right edge of a row shows about its agent.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum AgentActivity {
++    Idle,
++    /// Nothing is running, but the agent will wake itself at a scheduled time.
++    Scheduled,
++    /// The agent is answering, or has answered but still has tasks running in the background.
++    Working,
 +}
 +
-+/// Whether the agent is answering, or has answered but still has tasks running in the background.
- fn is_agent_working(typed: &TypedPane<'_>, app: &AppContext) -> bool {
++/// What an agent that has answered is still going to do on its own.
++fn activity_between_answers(terminal_view_id: EntityId, app: &AppContext) -> AgentActivity {
++    let context = CLIAgentSessionsModel::as_ref(app)
++        .session(terminal_view_id)
++        .map(|session| &session.session_context);
++    match context {
++        Some(context) if context.has_background_tasks => AgentActivity::Working,
++        Some(context) if context.has_schedule => AgentActivity::Scheduled,
++        _ => AgentActivity::Idle,
++    }
++}
++
++fn agent_activity(typed: &TypedPane<'_>, app: &AppContext) -> AgentActivity {
      let TypedPane::Terminal(terminal_pane) = typed else {
-         return false;
+-        return false;
++        return AgentActivity::Idle;
      };
      let terminal_view = terminal_pane.terminal_view(app);
 -    matches!(
 -        terminal_view_agent_icon_variant(terminal_view.as_ref(app), app),
--        Some(
--            IconWithStatusVariant::OzAgent {
--                status: Some(ConversationStatus::InProgress),
--                ..
--            } | IconWithStatusVariant::CLIAgent {
--                status: Some(ConversationStatus::InProgress),
--                ..
--            }
 +    let terminal_view = terminal_view.as_ref(app);
-+    has_background_tasks_for_terminal_view(terminal_view.id(), app)
-+        || matches!(
-+            terminal_view_agent_icon_variant(terminal_view, app),
-+            Some(
-+                IconWithStatusVariant::OzAgent {
-+                    status: Some(ConversationStatus::InProgress),
-+                    ..
-+                } | IconWithStatusVariant::CLIAgent {
-+                    status: Some(ConversationStatus::InProgress),
-+                    ..
-+                }
-+            )
-         )
++    match terminal_view_agent_icon_variant(terminal_view, app) {
+         Some(
+             IconWithStatusVariant::OzAgent {
+                 status: Some(ConversationStatus::InProgress),
+                 ..
+-            } | IconWithStatusVariant::CLIAgent {
++            }
++            | IconWithStatusVariant::CLIAgent {
+                 status: Some(ConversationStatus::InProgress),
+                 ..
+-            }
+-        )
 -    )
++            },
++        ) => AgentActivity::Working,
++        _ => activity_between_answers(terminal_view.id(), app),
++    }
  }
  
  fn has_unread_activity(typed: &TypedPane<'_>, app: &AppContext) -> bool {
+@@ -3657,19 +3693,30 @@ fn render_shortcut_hint(label: &str, appearance: &Appearance) -> Box<dyn Element
+ }
+ 
+ /// Row title line with its trailing indicators — the synchronized-inputs link
+-/// icon, the dots of a working agent and the unread-activity dot — pinned to the right edge.
++/// icon, the agent's activity and the unread-activity dot — pinned to the right edge.
+ /// Returns `title` untouched when the row has no indicator to show.
+ fn render_row_title_line(
+     title: Box<dyn Element>,
+     shows_synced_inputs: bool,
+-    is_agent_working: bool,
++    activity: AgentActivity,
+     shows_activity_indicator: bool,
+     shortcut_hint: Option<Box<dyn Element>>,
+     theme: &WarpTheme,
+ ) -> Box<dyn Element> {
+     let style = sidebar_style::current();
+-    let shows_dots = is_agent_working && style.working_indicator == WorkingIndicator::Dots;
+-    if !shows_synced_inputs && !shows_dots && !shows_activity_indicator && shortcut_hint.is_none() {
++    let shows_dots = match activity {
++        AgentActivity::Idle => false,
++        AgentActivity::Scheduled => style.scheduled_indicator == ScheduledIndicator::Dots,
++        AgentActivity::Working => style.working_indicator == WorkingIndicator::Dots,
++    };
++    let shows_clock = activity == AgentActivity::Scheduled
++        && style.scheduled_indicator == ScheduledIndicator::Clock;
++    if !shows_synced_inputs
++        && !shows_dots
++        && !shows_clock
++        && !shows_activity_indicator
++        && shortcut_hint.is_none()
++    {
+         return title;
+     }
+ 
+@@ -3683,6 +3730,18 @@ fn render_row_title_line(
+     if shows_dots {
+         indicators.add_child(WorkingDots::new(style).finish());
+     }
++    if shows_clock {
++        indicators.add_child(
++            ConstrainedBox::new(
++                WarpIcon::Clock
++                    .to_warpui_icon(theme.sub_text_color(theme.background()))
++                    .finish(),
++            )
++            .with_width(BADGE_ICON_SIZE)
++            .with_height(BADGE_ICON_SIZE)
++            .finish(),
++        );
++    }
+     if shows_activity_indicator {
+         indicators.add_child(render_title_indicator(theme));
+     }
+@@ -4826,7 +4885,7 @@ fn render_terminal_row_content(
+     let first_line_element = render_row_title_line(
+         first_line,
+         row_shows_synced_inputs_indicator(props, app),
+-        is_agent_working(&props.typed, app),
++        agent_activity(&props.typed, app),
+         has_unread_activity(&props.typed, app),
+         shortcut_hint_label(props, app).map(|label| render_shortcut_hint(&label, appearance)),
+         theme,
+@@ -5115,10 +5174,15 @@ fn render_summary_tab_item(
+     text_col.add_child(render_row_title_line(
+         title_region.finish(),
+         row_shows_synced_inputs_indicator(&props, app),
+-        summary
++        if summary
+             .primary_labels
+             .iter()
+-            .any(|label| matches!(label.status, Some(ConversationStatus::InProgress))),
++            .any(|label| matches!(label.status, Some(ConversationStatus::InProgress)))
++        {
++            AgentActivity::Working
++        } else {
++            AgentActivity::Idle
++        },
+         summary.has_unread_activity,
+         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
+         theme,
+@@ -7722,7 +7786,7 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+     let title_row = render_row_title_line(
+         title_element,
+         row_shows_synced_inputs_indicator(&props, app),
+-        is_agent_working(&props.typed, app),
++        agent_activity(&props.typed, app),
+         has_indicator,
+         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
+         theme,
