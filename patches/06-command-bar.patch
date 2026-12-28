@@ -289,10 +289,10 @@ index 0000000..3fc1c00
 +}
 diff --git a/app/src/terminal/view/command_bar/mod.rs b/app/src/terminal/view/command_bar/mod.rs
 new file mode 100644
-index 0000000..8c83a45
+index 0000000..aab7f56
 --- /dev/null
 +++ b/app/src/terminal/view/command_bar/mod.rs
-@@ -0,0 +1,881 @@
+@@ -0,0 +1,877 @@
 +//! A bar below a CLI agent with the prompts that the user has saved for it. A click types the
 +//! prompt into the agent's input; sending it is always left to the user.
 +
@@ -573,11 +573,7 @@ index 0000000..8c83a45
 +            return None;
 +        }
 +        let names = self.agent_names(app);
-+        let mut prompts = saved_prompts::load(&names)?;
-+        if agent != CLIAgent::Claude {
-+            // These are commands of Claude Code.
-+            prompts.common.clear();
-+        }
++        let prompts = saved_prompts::load(&names)?;
 +        let name = prompts.name.clone().or_else(|| names.into_iter().next());
 +        Some(Content {
 +            agent,
