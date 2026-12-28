@@ -222,10 +222,18 @@ index 1bec507..2b89be0 100644
      }
  }
 diff --git a/crates/warpui_core/src/core/app.rs b/crates/warpui_core/src/core/app.rs
-index 595c0fb..8098ee8 100644
+index 595c0fb..ad2f52d 100644
 --- a/crates/warpui_core/src/core/app.rs
 +++ b/crates/warpui_core/src/core/app.rs
-@@ -595,6 +595,8 @@ pub type DrawFrameErrorCallback = dyn Fn(&mut AppContext, WindowId);
+@@ -6,6 +6,7 @@ use std::path::Path;
+ use std::pin::pin;
+ use std::rc::{self, Rc};
+ use std::sync::atomic::{AtomicI64, Ordering};
++use std::time::Duration;
+ use std::sync::{Arc, OnceLock};
+ 
+ use anyhow::{Result, anyhow};
+@@ -595,6 +596,8 @@ pub type DrawFrameErrorCallback = dyn Fn(&mut AppContext, WindowId);
  
  pub type FrameDrawnCallback = dyn Fn(&mut AppContext, WindowId);
  
@@ -234,7 +242,7 @@ index 595c0fb..8098ee8 100644
  pub type BeforeOpenUrlCallback = dyn Fn(&str, &AppContext) -> String;
  
  pub struct AppContext {
-@@ -665,6 +667,11 @@ pub struct AppContext {
+@@ -665,6 +668,11 @@ pub struct AppContext {
      repaint_tasks: HashMap<TaskId, RepaintTask>,
      /// When the latest scene of a window has to be painted again, if it is animated.
      next_repaints: HashMap<WindowId, Instant>,
@@ -246,7 +254,7 @@ index 595c0fb..8098ee8 100644
  
      /// A channel used in tests that receives messages whenever a task
      /// completes.
-@@ -827,6 +834,9 @@ impl AppContext {
+@@ -827,6 +835,9 @@ impl AppContext {
              notify_tasks: Default::default(),
              repaint_tasks: Default::default(),
              next_repaints: Default::default(),
@@ -256,7 +264,7 @@ index 595c0fb..8098ee8 100644
              spawned_futures: Default::default(),
              #[cfg(test)]
              task_done: async_channel::unbounded(),
-@@ -1213,6 +1223,52 @@ impl AppContext {
+@@ -1213,6 +1224,52 @@ impl AppContext {
          self.first_frame_callback = Some(Box::new(callback));
      }
  
@@ -309,7 +317,7 @@ index 595c0fb..8098ee8 100644
      ///  Callback that is called whenever a frame is successfully drawn.
      pub fn on_frame_drawn<F: 'static + Fn(&mut AppContext, WindowId)>(&mut self, callback: F) {
          self.frame_drawn_callback = Some(Box::new(callback));
-@@ -2712,7 +2768,7 @@ impl AppContext {
+@@ -2712,7 +2769,7 @@ impl AppContext {
                          // All we need to do when a window is invalidated is
                          // request from the OS that it be redrawn.  We'll do all
                          // of the actual work later.
@@ -318,7 +326,7 @@ index 595c0fb..8098ee8 100644
  
                          // In tests there's typically no host event loop pumping redraws in
                          // step with assertions, so build the scene eagerly here. This also
-@@ -2798,6 +2854,8 @@ impl AppContext {
+@@ -2798,6 +2855,8 @@ impl AppContext {
          self.invalidation_callbacks.remove(&window_id);
          self.window_invalidations.remove(&window_id);
          self.next_repaints.remove(&window_id);
@@ -327,7 +335,7 @@ index 595c0fb..8098ee8 100644
          self.last_observed_active_cursor_positions
              .remove(&window_id);
          self.view_parents.remove(&window_id);
-@@ -2950,6 +3008,7 @@ impl AppContext {
+@@ -2950,6 +3009,7 @@ impl AppContext {
  
      /// Builds a new scene for the given window.
      fn build_scene(&mut self, window_id: WindowId, window: &dyn WindowContext) -> Rc<Scene> {
