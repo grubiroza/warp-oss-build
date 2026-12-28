@@ -1,36 +1,52 @@
 diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
-index ac4fa0c..2118660 100644
+index ac4fa0c..69faab9 100644
 --- a/app/src/terminal/view.rs
 +++ b/app/src/terminal/view.rs
-@@ -26967,7 +26967,10 @@ impl TerminalView {
+@@ -26957,6 +26957,7 @@ impl TerminalView {
+             .is_active_and_long_running();
+ 
+         let image_filepaths = get_image_filepaths_from_paths(paths);
++        let has_only_images = image_filepaths.len() == paths.len();
+ 
+         // CLI-agent paste path: when a CLI agent (e.g. Claude Code) is the
+         // foreground long-running process and the user is interacting with its
+@@ -26967,7 +26968,10 @@ impl TerminalView {
          // typed into the agent's prompt. When the rich input is open we leave
          // the existing chip-attach flow alone, since that's where the user
          // explicitly asked the drop to land.
 -        if !image_filepaths.is_empty()
 +        // Not on Windows: the clipboard there does not take images, so the agent would get nothing
-+        // and the user would lose what they had copied. The path is typed instead (see below).
++        // and the user would lose what they had copied. The path is pasted instead (see below).
 +        if !cfg!(windows)
 +            && !image_filepaths.is_empty()
              && image_filepaths.len() == paths.len()
              && is_in_long_running_command
              && self.has_active_cli_agent_session(ctx)
-@@ -27008,12 +27011,14 @@ impl TerminalView {
-             // For long-running commands in MSYS2/Git Bash on Windows, skip
-             // conversion and shell escaping. Executables in git bash
-             // aren't git bash _specific_, they still expect paths in
--            // the native windows format.
--            let is_msys2_long_running = cfg!(windows)
-+            // the native windows format. The same goes for a CLI agent in any
-+            // shell: it reads the path as text, not as a shell argument.
-+            let expects_plain_windows_paths = cfg!(windows)
-                 && !session.is_wsl()
--                && session.shell_family() == ShellFamily::Posix
--                && is_in_long_running_command;
--            if is_msys2_long_running {
-+                && is_in_long_running_command
-+                && (session.shell_family() == ShellFamily::Posix
-+                    || self.has_active_cli_agent_session(ctx));
-+            if expects_plain_windows_paths {
-                 let input = warpui::clipboard_utils::escaped_paths_str(paths, None);
-                 self.typed_characters_on_terminal(&input, ctx);
-                 return;
+@@ -27001,6 +27005,27 @@ impl TerminalView {
+             return;
+         };
+ 
++        // A CLI agent on Windows gets the paths as if the files had been copied and pasted: without
++        // shell escaping, and as a paste, which is how it recognizes the path of an image and
++        // attaches the image itself.
++        if cfg!(windows)
++            && !session.is_wsl()
++            && !session.is_ssh_wrapper_session()
++            && is_in_long_running_command
++            && self.has_active_cli_agent_session(ctx)
++        {
++            let mut input = paths.join(" ");
++            if self.model.lock().needs_bracketed_paste() {
++                input = format!("{BRACKETED_PASTE_PREFIX}{input}{BRACKETED_PASTE_SUFFIX}");
++            }
++            if !has_only_images {
++                // In case of back-to-back drops. Agents put a space behind an image themselves.
++                input.push(' ');
++            }
++            self.write_user_bytes_to_pty(input.into_bytes(), ctx);
++            return;
++        }
++
+         let sshed = session.is_ssh_wrapper_session();
+         if sshed && !paths.is_empty() && FeatureFlag::SshDragAndDrop.is_enabled() {
+             self.initiate_ssh_file_upload(paths, ctx);
