@@ -1,0 +1,1415 @@
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index 2118660..d7d601b 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -5,6 +5,7 @@ mod block_banner;
+ pub mod block_onboarding;
+ pub(crate) mod blocklist_filter;
+ mod bookmarks;
++mod command_bar;
+ mod context_menu;
+ pub mod init;
+ pub mod inline_banner;
+@@ -96,6 +97,7 @@ use cloud_object_client::ObjectActionType;
+ use cloud_objects::cloud_object::{GenericStringObjectFormat, JsonObjectType};
+ use cloud_objects::drive::CloudObjectTypeAndId;
+ use cloud_objects::ids::{ObjectUid, SyncId};
++use command_bar::CommandBar;
+ use command_corrections::rules::generic::history::History as CommandCorrectionsHistoryRule;
+ use command_corrections::rules::{Rule, RuleId as CommandCorrectionsRuleId};
+ use command_corrections::{Command, Correction, HistoryItem, SessionMetadata, correct_command};
+@@ -2913,6 +2915,7 @@ pub struct TerminalView {
+     cli_subagent_views: HashMap<BlockId, ViewHandle<CLISubagentView>>,
+     cli_subagent_controller: ModelHandle<CLISubagentController>,
+     use_agent_footer: ViewHandle<UseAgentToolbar>,
++    command_bar: ViewHandle<CommandBar>,
+ 
+     agent_view_controller: ModelHandle<AgentViewController>,
+     agent_view_back_button: ViewHandle<ActionButton>,
+@@ -4331,6 +4334,18 @@ impl TerminalView {
+                 ctx,
+             )
+         });
++        let command_bar = ctx.add_typed_action_view(|ctx| {
++            CommandBar::new(
++                terminal_view_id,
++                model.clone(),
++                pane_configuration.clone(),
++                &model_events_handle,
++                ctx,
++            )
++        });
++        ctx.subscribe_to_view(&command_bar, |me, _, event, ctx| {
++            me.handle_command_bar_event(event, ctx);
++        });
+         let orchestration_pill_bar = ctx.add_typed_action_view(|ctx| {
+             OrchestrationPillBar::new(agent_view_controller.clone(), ctx)
+         });
+@@ -4520,6 +4535,7 @@ impl TerminalView {
+             cli_subagent_views: Default::default(),
+             cli_subagent_controller,
+             use_agent_footer: use_agent_button_bar,
++            command_bar,
+             agent_view_controller,
+             agent_view_back_button,
+             orchestration_pill_bar,
+@@ -29115,6 +29131,9 @@ impl View for TerminalView {
+                         column.add_child(ChildView::new(&self.use_agent_footer).finish());
+                     }
+ 
++                    // Takes no space while there is nothing to show.
++                    column.add_child(ChildView::new(&self.command_bar).finish());
++
+                     let input_box_visible = self.is_input_box_visible(&model, app);
+                     if input_box_visible {
+                         column.add_child(self.render_input());
+diff --git a/app/src/terminal/view/command_bar/fitting_row.rs b/app/src/terminal/view/command_bar/fitting_row.rs
+new file mode 100644
+index 0000000..9ed35a4
+--- /dev/null
++++ b/app/src/terminal/view/command_bar/fitting_row.rs
+@@ -0,0 +1,160 @@
++//! A row that shows as many of its items as fit, and an extra item at the end when some do not.
++
++use std::ops::Range;
++
++use warpui::elements::{Axis, Point};
++use warpui::event::DispatchedEvent;
++use warpui::geometry::vector::{Vector2F, vec2f};
++use warpui::{
++    AfterLayoutContext, AppContext, Element, EventContext, LayoutContext, PaintContext,
++    SizeConstraint,
++};
++
++pub(super) struct FittingRow {
++    items: Vec<Box<dyn Element>>,
++    /// Stands for the items that do not fit.
++    overflow: Box<dyn Element>,
++    /// The item that has to stay visible the longest.
++    current: usize,
++    spacing: f32,
++    visible: Range<usize>,
++    painted: bool,
++    size: Option<Vector2F>,
++    origin: Option<Point>,
++}
++
++impl FittingRow {
++    pub(super) fn new(
++        items: Vec<Box<dyn Element>>,
++        overflow: Box<dyn Element>,
++        current: usize,
++        spacing: f32,
++    ) -> Self {
++        Self {
++            visible: 0..items.len(),
++            items,
++            overflow,
++            current,
++            spacing,
++            painted: false,
++            size: None,
++            origin: None,
++        }
++    }
++
++    fn visible_children(&mut self) -> impl Iterator<Item = &mut Box<dyn Element>> {
++        let all_fit = self.visible.len() == self.items.len();
++        self.items[self.visible.clone()]
++            .iter_mut()
++            .chain((!all_fit).then_some(&mut self.overflow))
++    }
++}
++
++/// The items that fit into `available`. Items before `current` give way first, then the last ones.
++fn visible_range(
++    widths: &[f32],
++    overflow_width: f32,
++    current: usize,
++    spacing: f32,
++    available: f32,
++) -> Range<usize> {
++    let width = |range: &Range<usize>| {
++        widths[range.clone()]
++            .iter()
++            .map(|width| width + spacing)
++            .sum::<f32>()
++    };
++    let mut range = 0..widths.len();
++    if width(&range) - spacing <= available {
++        return range;
++    }
++    while !range.is_empty() && width(&range) + overflow_width > available {
++        if range.start < current && range.len() > 1 {
++            range.start += 1;
++        } else {
++            range.end -= 1;
++        }
++    }
++    range
++}
++
++impl Element for FittingRow {
++    fn layout(
++        &mut self,
++        constraint: SizeConstraint,
++        ctx: &mut LayoutContext,
++        app: &AppContext,
++    ) -> Vector2F {
++        let child_constraint =
++            SizeConstraint::child_constraint_along_axis(Axis::Horizontal, constraint);
++        let overflow_size = self.overflow.layout(child_constraint, ctx, app);
++        let mut height = overflow_size.y();
++        let mut widths = Vec::with_capacity(self.items.len());
++        for item in &mut self.items {
++            let size = item.layout(child_constraint, ctx, app);
++            height = height.max(size.y());
++            widths.push(size.x());
++        }
++        self.visible = visible_range(
++            &widths,
++            overflow_size.x(),
++            self.current,
++            self.spacing,
++            constraint.max.x(),
++        );
++        let size = vec2f(constraint.max.x(), height);
++        self.size = Some(size);
++        size
++    }
++
++    fn after_layout(&mut self, ctx: &mut AfterLayoutContext, app: &AppContext) {
++        for child in self.visible_children() {
++            child.after_layout(ctx, app);
++        }
++    }
++
++    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
++        self.origin = Some(Point::from_vec2f(origin, ctx.scene.z_index()));
++        self.painted = true;
++        let height = self.size.map_or(0., |size| size.y());
++        let spacing = self.spacing;
++        let mut x = 0.;
++        for child in self.visible_children() {
++            let size = child.size().unwrap_or_default();
++            child.paint(
++                origin + vec2f(x, (height - size.y()) / 2.),
++                ctx,
++                app,
++            );
++            x += size.x() + spacing;
++        }
++    }
++
++    fn size(&self) -> Option<Vector2F> {
++        self.size
++    }
++
++    fn origin(&self) -> Option<Point> {
++        self.origin
++    }
++
++    fn dispatch_event(
++        &mut self,
++        event: &DispatchedEvent,
++        ctx: &mut EventContext,
++        app: &AppContext,
++    ) -> bool {
++        if !self.painted {
++            return false;
++        }
++        let mut handled = false;
++        for child in self.visible_children() {
++            handled |= child.dispatch_event(event, ctx, app);
++        }
++        handled
++    }
++}
++
++#[cfg(test)]
++#[path = "fitting_row_tests.rs"]
++mod tests;
+diff --git a/app/src/terminal/view/command_bar/fitting_row_tests.rs b/app/src/terminal/view/command_bar/fitting_row_tests.rs
+new file mode 100644
+index 0000000..3fc1c00
+--- /dev/null
++++ b/app/src/terminal/view/command_bar/fitting_row_tests.rs
+@@ -0,0 +1,38 @@
++use super::visible_range;
++
++const WIDTHS: [f32; 5] = [50.; 5];
++
++fn visible(current: usize, available: f32) -> std::ops::Range<usize> {
++    visible_range(&WIDTHS, 20., current, 10., available)
++}
++
++#[test]
++fn everything_fits() {
++    assert_eq!(visible(2, 290.), 0..5);
++}
++
++#[test]
++fn done_items_give_way_first() {
++    assert_eq!(visible(2, 289.), 1..5);
++    assert_eq!(visible(2, 200.), 2..5);
++    assert_eq!(visible(2, 199.), 2..4);
++    assert_eq!(visible(2, 80.), 2..3);
++}
++
++#[test]
++fn last_items_give_way_at_the_start() {
++    assert_eq!(visible(0, 200.), 0..3);
++}
++
++#[test]
++fn only_the_extra_item_is_left() {
++    assert!(visible(2, 79.).is_empty());
++    assert!(visible(5, 0.).is_empty());
++    assert_eq!(visible(5, 80.), 4..5);
++}
++
++#[test]
++fn no_items() {
++    assert_eq!(visible_range(&[], 20., 0, 10., 100.), 0..0);
++    assert_eq!(visible_range(&[], 20., 0, 10., 0.), 0..0);
++}
+diff --git a/app/src/terminal/view/command_bar/mod.rs b/app/src/terminal/view/command_bar/mod.rs
+new file mode 100644
+index 0000000..9bee1fb
+--- /dev/null
++++ b/app/src/terminal/view/command_bar/mod.rs
+@@ -0,0 +1,829 @@
++//! A bar below a CLI agent with the prompts that the user has saved for it. A click types the
++//! prompt into the agent's input; sending it is always left to the user.
++
++mod fitting_row;
++mod saved_prompts;
++
++use std::cmp::Ordering;
++use std::sync::Arc;
++use std::time::Duration;
++
++use fitting_row::FittingRow;
++use parking_lot::FairMutex;
++use pathfinder_color::ColorU;
++use pathfinder_geometry::vector::vec2f;
++use saved_prompts::{AgentPrompts, SavedPrompt};
++use warp_core::ui::appearance::Appearance;
++use warp_core::ui::color::coloru_with_opacity;
++use warp_core::ui::icons::Icon;
++use warp_core::ui::theme::color::internal_colors;
++use warpui::r#async::Timer;
++use warpui::elements::{
++    Border, ChildAnchor, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
++    Empty, Expanded, Flex, Hoverable, MainAxisSize, MouseStateHandle, OffsetPositioning,
++    ParentAnchor, ParentElement, ParentOffsetBounds, Radius, Stack, Text,
++};
++use warpui::fonts::{Properties, Weight};
++use warpui::platform::Cursor;
++use warpui::ui_components::components::UiComponent;
++use warpui::windowing::{StateEvent, WindowManager};
++use warpui::{
++    AppContext, Element, Entity, EntityId, ModelHandle, SingletonEntity, TypedActionView, View,
++    ViewContext, ViewHandle,
++};
++
++use super::TerminalView;
++use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuItemFields};
++use crate::pane_group::PaneConfiguration;
++use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
++use crate::terminal::model_events::{ModelEvent, ModelEventDispatcher};
++use crate::terminal::{CLIAgent, TerminalModel};
++use crate::ui_components::icon_with_status::{circle_size, render_agent_logo};
++use crate::workspace::WorkspaceRegistry;
++
++/// The page that writes the saved prompts. The agent's name is added behind it.
++const EDITOR_URL: &str = "http://127.0.0.1:8791/komande#";
++
++const BAR_HEIGHT: f32 = 40.;
++const BUTTON_HEIGHT: f32 = 27.;
++const BUTTON_PADDING: f32 = 9.;
++const BUTTON_GAP: f32 = 6.;
++const STEP_GAP: f32 = 5.;
++const CORNER_RADIUS: f32 = 4.;
++const FONT_SIZE: f32 = 14.5;
++const ICON_SIZE: f32 = 14.;
++const LOGO_SIZE: f32 = 24.;
++const TOOLTIP_MAX_WIDTH: f32 = 480.;
++const TOOLTIP_DELAY: Duration = Duration::from_millis(400);
++const POPUP_OFFSET: f32 = -6.;
++const MENU_WIDTH: f32 = 280.;
++
++/// Between the prompt and the keys that move the cursor back, so that the agent reads them apart.
++const CURSOR_DELAY: Duration = Duration::from_millis(50);
++const CURSOR_LEFT: &str = "\x1b[D";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum BarMenu {
++    Steps,
++    Senders,
++}
++
++/// Prompts are referred to by their index, since actions are written to the log.
++#[derive(Clone, Debug, PartialEq)]
++pub(super) enum CommandBarAction {
++    TypeStep(usize),
++    TypeCommon(usize),
++    TypeMessage,
++    TypeMessageFrom(usize),
++    ToggleMenu(BarMenu),
++    OpenEditor,
++}
++
++pub(super) enum CommandBarEvent {
++    TypePrompt(String),
++    MenuClosed,
++}
++
++#[derive(Clone, PartialEq)]
++struct Content {
++    agent: CLIAgent,
++    /// The name under which the user edits the agent's prompts.
++    name: String,
++    prompts: AgentPrompts,
++}
++
++#[derive(Default)]
++struct MouseStates {
++    steps: Vec<MouseStateHandle>,
++    common: Vec<MouseStateHandle>,
++    message: MouseStateHandle,
++    senders: MouseStateHandle,
++    overflow: MouseStateHandle,
++    editor: MouseStateHandle,
++}
++
++pub(super) struct CommandBar {
++    terminal_view_id: EntityId,
++    terminal_model: Arc<FairMutex<TerminalModel>>,
++    pane_configuration: ModelHandle<PaneConfiguration>,
++    /// `None` while the bar is hidden: no agent is running, or there is no file with prompts.
++    content: Option<Content>,
++    /// The step that comes next in the agent's current session.
++    next_step: usize,
++    session_id: Option<String>,
++    menu: ViewHandle<Menu<CommandBarAction>>,
++    open_menu: Option<BarMenu>,
++    mouse_states: MouseStates,
++}
++
++impl CommandBar {
++    pub(super) fn new(
++        terminal_view_id: EntityId,
++        terminal_model: Arc<FairMutex<TerminalModel>>,
++        pane_configuration: ModelHandle<PaneConfiguration>,
++        model_event_dispatcher: &ModelHandle<ModelEventDispatcher>,
++        ctx: &mut ViewContext<Self>,
++    ) -> Self {
++        let menu = ctx.add_typed_action_view(|_| {
++            Menu::new()
++                .with_width(MENU_WIDTH)
++                .with_drop_shadow()
++                .prevent_interaction_with_other_elements()
++        });
++        ctx.subscribe_to_view(&menu, |me, _, event, ctx| {
++            if let MenuEvent::Close { .. } = event {
++                me.close_menu(ctx);
++            }
++        });
++
++        ctx.subscribe_to_model(
++            &CLIAgentSessionsModel::handle(ctx),
++            move |me, _, event, ctx| {
++                if event.terminal_view_id() == terminal_view_id {
++                    me.handle_session_event(event, ctx);
++                }
++            },
++        );
++
++        // The prompts are edited in the browser, so look at them again when the user comes back.
++        ctx.subscribe_to_model(&WindowManager::handle(ctx), |me, _, event, ctx| {
++            let StateEvent::ValueChanged { current, previous } = event;
++            if current.active_window != previous.active_window {
++                me.refresh(ctx);
++            }
++        });
++
++        // The background depends on the screen that the agent uses.
++        ctx.subscribe_to_model(model_event_dispatcher, |_, _, event, ctx| {
++            if let ModelEvent::TerminalModeSwapped(..) = event {
++                ctx.notify();
++            }
++        });
++
++        Self {
++            terminal_view_id,
++            terminal_model,
++            pane_configuration,
++            content: None,
++            next_step: 0,
++            session_id: None,
++            menu,
++            open_menu: None,
++            mouse_states: MouseStates::default(),
++        }
++    }
++
++    fn handle_session_event(
++        &mut self,
++        event: &CLIAgentSessionsModelEvent,
++        ctx: &mut ViewContext<Self>,
++    ) {
++        let next_step = self.next_step;
++        match event {
++            CLIAgentSessionsModelEvent::Started { .. }
++            | CLIAgentSessionsModelEvent::Ended { .. } => {
++                self.next_step = 0;
++                self.session_id = None;
++            }
++            CLIAgentSessionsModelEvent::StatusChanged {
++                is_prompt_submit: true,
++                session_context,
++                ..
++            } => {
++                self.follow_session(session_context.session_id.as_deref());
++                if let Some(content) = &self.content
++                    && let Some(query) = &session_context.query
++                    && let Some(step) = content.prompts.step_after(query, self.next_step)
++                {
++                    self.next_step = step;
++                }
++            }
++            CLIAgentSessionsModelEvent::SessionUpdated { .. } => {
++                let session_id = CLIAgentSessionsModel::as_ref(ctx)
++                    .session(self.terminal_view_id)
++                    .and_then(|session| session.session_context.session_id.clone());
++                self.follow_session(session_id.as_deref());
++            }
++            CLIAgentSessionsModelEvent::StatusChanged { .. }
++            | CLIAgentSessionsModelEvent::InputSessionChanged { .. } => {}
++        }
++        if self.next_step != next_step {
++            ctx.notify();
++        }
++        self.refresh(ctx);
++    }
++
++    /// Starts from the first step when the agent starts a new session, for example after `/clear`.
++    fn follow_session(&mut self, session_id: Option<&str>) {
++        let Some(session_id) = session_id else {
++            return;
++        };
++        if self.session_id.as_deref() == Some(session_id) {
++            return;
++        }
++        if self.session_id.replace(session_id.to_owned()).is_some() {
++            self.next_step = 0;
++        }
++    }
++
++    fn refresh(&mut self, ctx: &mut ViewContext<Self>) {
++        let content = self.read_content(ctx);
++        if content == self.content {
++            return;
++        }
++        self.close_menu(ctx);
++        let handles = |count: usize| (0..count).map(|_| MouseStateHandle::default()).collect();
++        self.mouse_states = content
++            .as_ref()
++            .map(|content| MouseStates {
++                steps: handles(content.prompts.steps.len()),
++                common: handles(content.prompts.common.len()),
++                ..Default::default()
++            })
++            .unwrap_or_default();
++        self.content = content;
++        ctx.notify();
++    }
++
++    fn read_content(&self, app: &AppContext) -> Option<Content> {
++        let sessions = CLIAgentSessionsModel::as_ref(app);
++        let agent = sessions.session(self.terminal_view_id)?.agent;
++        // The rich input has a bar of its own, and Warp's TUI is not somebody else's agent.
++        if sessions.is_input_open(self.terminal_view_id) || agent == CLIAgent::WarpTui {
++            return None;
++        }
++        let names = self.agent_names(app);
++        let mut prompts = saved_prompts::load(&names)?;
++        if agent != CLIAgent::Claude {
++            // These are commands of Claude Code.
++            prompts.common.clear();
++        }
++        let name = prompts.name.clone().or_else(|| names.into_iter().next());
++        Some(Content {
++            agent,
++            name: name.unwrap_or_default(),
++            prompts,
++        })
++    }
++
++    /// What the user may call this agent: the name given to the pane, the name given to the tab,
++    /// and the title that the agent has set itself.
++    fn agent_names(&self, app: &AppContext) -> Vec<String> {
++        let tab_title = WorkspaceRegistry::as_ref(app)
++            .all_workspaces(app)
++            .iter()
++            .find_map(|(_, workspace)| {
++                workspace.as_ref(app).tab_views().find_map(|pane_group| {
++                    let pane_group = pane_group.as_ref(app);
++                    pane_group
++                        .contains_terminal_view(self.terminal_view_id, app)
++                        .then(|| pane_group.custom_title(app))
++                })
++            })
++            .flatten();
++        let pane_configuration = self.pane_configuration.as_ref(app);
++        [
++            pane_configuration
++                .custom_vertical_tabs_title()
++                .map(str::to_owned),
++            tab_title,
++            Some(pane_configuration.title().to_owned()),
++        ]
++        .into_iter()
++        .flatten()
++        .map(|name| {
++            // Agents put a status character in front of their title.
++            name.trim_start_matches(|c: char| !c.is_alphanumeric())
++                .trim()
++                .to_owned()
++        })
++        .filter(|name| !name.is_empty())
++        .collect()
++    }
++
++    fn close_menu(&mut self, ctx: &mut ViewContext<Self>) {
++        if self.open_menu.take().is_some() {
++            ctx.emit(CommandBarEvent::MenuClosed);
++            ctx.notify();
++        }
++    }
++
++    fn show_menu(&mut self, menu: BarMenu, ctx: &mut ViewContext<Self>) {
++        let Some(content) = &self.content else {
++            return;
++        };
++        let item = |label: String, action: CommandBarAction| {
++            MenuItem::Item(MenuItemFields::new(label).with_on_select_action(action))
++        };
++        let items: Vec<_> = match menu {
++            BarMenu::Steps => content
++                .prompts
++                .steps
++                .iter()
++                .enumerate()
++                .map(|(index, step)| item(step.label.clone(), CommandBarAction::TypeStep(index)))
++                .collect(),
++            BarMenu::Senders => content
++                .prompts
++                .senders
++                .iter()
++                .enumerate()
++                .map(|(index, sender)| {
++                    item(
++                        format!("od {sender} agenta"),
++                        CommandBarAction::TypeMessageFrom(index),
++                    )
++                })
++                .collect(),
++        };
++        let outline = Appearance::as_ref(ctx).theme().outline().into_solid();
++        let border = Border::all(1.).with_border_color(outline);
++        self.menu.update(ctx, |menu, ctx| {
++            menu.set_border(Some(border));
++            menu.set_items(items, ctx);
++        });
++        self.open_menu = Some(menu);
++        ctx.focus(&self.menu);
++        ctx.notify();
++    }
++
++    fn prompt_button(
++        &self,
++        prompt: &SavedPrompt,
++        mouse_state: &MouseStateHandle,
++        action: CommandBarAction,
++        style: ButtonStyle,
++        side: PopupSide,
++        app: &AppContext,
++    ) -> Box<dyn Element> {
++        BarButton {
++            label: ButtonLabel::Text(prompt.label.clone()),
++            tooltip: (prompt.text != prompt.label).then(|| prompt.text.clone()),
++            mouse_state,
++            action,
++            style,
++            side,
++            joined: None,
++        }
++        .render(app)
++    }
++
++    /// The menu is anchored to the button that opens it.
++    fn with_menu(
++        &self,
++        button: Box<dyn Element>,
++        menu: BarMenu,
++        side: PopupSide,
++    ) -> Box<dyn Element> {
++        if self.open_menu != Some(menu) {
++            return button;
++        }
++        let mut stack = Stack::new().with_child(button);
++        stack.add_positioned_overlay_child(ChildView::new(&self.menu).finish(), side.above());
++        stack.finish()
++    }
++
++    fn render_steps(
++        &self,
++        content: &Content,
++        styles: &ButtonStyles,
++        app: &AppContext,
++    ) -> Box<dyn Element> {
++        let appearance = Appearance::as_ref(app);
++        let steps = content
++            .prompts
++            .steps
++            .iter()
++            .zip(&self.mouse_states.steps)
++            .enumerate()
++            .map(|(index, (step, mouse_state))| {
++                let style = match index.cmp(&self.next_step) {
++                    Ordering::Less => styles.done,
++                    Ordering::Equal => styles.next,
++                    Ordering::Greater => styles.normal,
++                };
++                let button = self.prompt_button(
++                    step,
++                    mouse_state,
++                    CommandBarAction::TypeStep(index),
++                    style,
++                    PopupSide::Left,
++                    app,
++                );
++                if index == 0 {
++                    return button;
++                }
++                let arrow = Text::new_inline("›", appearance.ui_font_family(), FONT_SIZE)
++                    .with_color(styles.arrow)
++                    .with_selectable(false)
++                    .finish();
++                Flex::row()
++                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
++                    .with_spacing(STEP_GAP)
++                    .with_child(arrow)
++                    .with_child(button)
++                    .finish()
++            })
++            .collect();
++        let overflow = BarButton {
++            label: ButtonLabel::Text("…".to_owned()),
++            tooltip: None,
++            mouse_state: &self.mouse_states.overflow,
++            action: CommandBarAction::ToggleMenu(BarMenu::Steps),
++            style: styles.normal,
++            side: PopupSide::Left,
++            joined: None,
++        }
++        .render(app);
++        FittingRow::new(
++            steps,
++            self.with_menu(overflow, BarMenu::Steps, PopupSide::Left),
++            self.next_step,
++            STEP_GAP,
++        )
++        .finish()
++    }
++
++    fn render_message_button(
++        &self,
++        content: &Content,
++        styles: &ButtonStyles,
++        app: &AppContext,
++    ) -> Box<dyn Element> {
++        let has_senders = !content.prompts.senders.is_empty();
++        let message = BarButton {
++            label: ButtonLabel::Text("imaš poruku".to_owned()),
++            tooltip: None,
++            mouse_state: &self.mouse_states.message,
++            action: CommandBarAction::TypeMessage,
++            style: styles.normal,
++            side: PopupSide::Right,
++            joined: has_senders.then_some(PopupSide::Right),
++        }
++        .render(app);
++        if !has_senders {
++            return message;
++        }
++        let senders = BarButton {
++            label: ButtonLabel::Icon(Icon::ChevronUp),
++            tooltip: None,
++            mouse_state: &self.mouse_states.senders,
++            action: CommandBarAction::ToggleMenu(BarMenu::Senders),
++            style: styles.normal,
++            side: PopupSide::Right,
++            joined: Some(PopupSide::Left),
++        }
++        .render(app);
++        let both = Flex::row()
++            .with_cross_axis_alignment(CrossAxisAlignment::Center)
++            .with_child(message)
++            .with_child(senders)
++            .finish();
++        self.with_menu(both, BarMenu::Senders, PopupSide::Right)
++    }
++}
++
++impl Entity for CommandBar {
++    type Event = CommandBarEvent;
++}
++
++impl TypedActionView for CommandBar {
++    type Action = CommandBarAction;
++
++    fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
++        let Some(content) = &self.content else {
++            return;
++        };
++        let prompts = &content.prompts;
++        let text = |prompt: Option<&SavedPrompt>| prompt.map(|prompt| prompt.text.clone());
++        let prompt = match action {
++            CommandBarAction::TypeStep(index) => {
++                let prompt = text(prompts.steps.get(*index));
++                self.next_step = index + 1;
++                prompt
++            }
++            CommandBarAction::TypeCommon(index) => text(prompts.common.get(*index)),
++            CommandBarAction::TypeMessage => Some("imaš poruku".to_owned()),
++            CommandBarAction::TypeMessageFrom(index) => prompts
++                .senders
++                .get(*index)
++                .map(|sender| format!("imaš poruku od {sender} agenta")),
++            CommandBarAction::ToggleMenu(menu) => {
++                if self.open_menu == Some(*menu) {
++                    self.close_menu(ctx);
++                } else {
++                    self.show_menu(*menu, ctx);
++                }
++                return;
++            }
++            CommandBarAction::OpenEditor => {
++                ctx.open_url(&format!(
++                    "{EDITOR_URL}{}",
++                    urlencoding::encode(&content.name)
++                ));
++                return;
++            }
++        };
++        self.open_menu = None;
++        if let Some(prompt) = prompt {
++            ctx.emit(CommandBarEvent::TypePrompt(prompt));
++        }
++        ctx.notify();
++    }
++}
++
++impl View for CommandBar {
++    fn ui_name() -> &'static str {
++        "CommandBar"
++    }
++
++    fn render(&self, app: &AppContext) -> Box<dyn Element> {
++        let Some(content) = &self.content else {
++            return Empty::new().finish();
++        };
++        let styles = ButtonStyles::new(content.prompts.color, Appearance::as_ref(app));
++
++        // The circle is at the top of the logo's box; the margin puts it in the middle.
++        let logo = Container::new(render_agent_logo(content.agent, LOGO_SIZE, 100))
++            .with_margin_top(LOGO_SIZE - circle_size(LOGO_SIZE))
++            .finish();
++
++        let mut row = Flex::row()
++            .with_main_axis_size(MainAxisSize::Max)
++            .with_cross_axis_alignment(CrossAxisAlignment::Center)
++            .with_spacing(BUTTON_GAP)
++            .with_child(logo)
++            .with_child(Expanded::new(1., self.render_steps(content, &styles, app)).finish())
++            .with_child(self.render_message_button(content, &styles, app));
++        for (index, (prompt, mouse_state)) in content
++            .prompts
++            .common
++            .iter()
++            .zip(&self.mouse_states.common)
++            .enumerate()
++        {
++            row.add_child(self.prompt_button(
++                prompt,
++                mouse_state,
++                CommandBarAction::TypeCommon(index),
++                styles.normal,
++                PopupSide::Right,
++                app,
++            ));
++        }
++        row.add_child(
++            BarButton {
++                label: ButtonLabel::Icon(Icon::Pencil),
++                tooltip: Some("Uredi komande".to_owned()),
++                mouse_state: &self.mouse_states.editor,
++                action: CommandBarAction::OpenEditor,
++                style: styles.normal,
++                side: PopupSide::Right,
++                joined: None,
++            }
++            .render(app),
++        );
++
++        let mut bar = Container::new(
++            ConstrainedBox::new(row.finish())
++                .with_height(BAR_HEIGHT)
++                .finish(),
++        )
++        .with_horizontal_padding(*super::PADDING_LEFT);
++        // The same background as the agent's screen, so that the bar looks like a part of it.
++        let terminal_model = self.terminal_model.lock();
++        if terminal_model.is_alt_screen_active()
++            && let Some(background) = terminal_model.alt_screen().inferred_bg_color()
++        {
++            bar = bar.with_background(background);
++        }
++        bar.finish()
++    }
++}
++
++/// The side of the bar on which something is, and to which its popup is aligned.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum PopupSide {
++    Left,
++    Right,
++}
++
++impl PopupSide {
++    fn above(self) -> OffsetPositioning {
++        let (parent, child) = match self {
++            Self::Left => (ParentAnchor::TopLeft, ChildAnchor::BottomLeft),
++            Self::Right => (ParentAnchor::TopRight, ChildAnchor::BottomRight),
++        };
++        OffsetPositioning::offset_from_parent(
++            vec2f(0., POPUP_OFFSET),
++            ParentOffsetBounds::WindowByPosition,
++            parent,
++            child,
++        )
++    }
++}
++
++#[derive(Clone, Copy)]
++struct ButtonStyle {
++    text: ColorU,
++    hovered_text: ColorU,
++    border: ColorU,
++    background: ColorU,
++    hovered_background: ColorU,
++    weight: Weight,
++}
++
++struct ButtonStyles {
++    normal: ButtonStyle,
++    /// The step that comes next.
++    next: ButtonStyle,
++    /// A step that has been sent already.
++    done: ButtonStyle,
++    /// Between two steps.
++    arrow: ColorU,
++}
++
++impl ButtonStyles {
++    fn new(color: ColorU, appearance: &Appearance) -> Self {
++        let theme = appearance.theme();
++        let text = theme.sub_text_color(theme.background()).into_solid();
++        let hovered_text = theme.main_text_color(theme.background()).into_solid();
++        let border = theme.outline().into_solid();
++        let normal = ButtonStyle {
++            text,
++            hovered_text,
++            border,
++            background: ColorU::transparent_black(),
++            hovered_background: internal_colors::fg_overlay_2(theme).into_solid(),
++            weight: Weight::Semibold,
++        };
++        Self {
++            normal,
++            next: ButtonStyle {
++                text: hovered_text,
++                border: color,
++                background: coloru_with_opacity(color, 26),
++                hovered_background: coloru_with_opacity(color, 42),
++                ..normal
++            },
++            done: ButtonStyle {
++                text: coloru_with_opacity(text, 60),
++                border: coloru_with_opacity(border, 60),
++                weight: Weight::Normal,
++                ..normal
++            },
++            arrow: coloru_with_opacity(text, 50),
++        }
++    }
++}
++
++enum ButtonLabel {
++    Text(String),
++    Icon(Icon),
++}
++
++struct BarButton<'a> {
++    label: ButtonLabel,
++    tooltip: Option<String>,
++    mouse_state: &'a MouseStateHandle,
++    action: CommandBarAction,
++    style: ButtonStyle,
++    side: PopupSide,
++    /// The side on which another button follows without a gap.
++    joined: Option<PopupSide>,
++}
++
++impl BarButton<'_> {
++    fn render(self, app: &AppContext) -> Box<dyn Element> {
++        let Self {
++            label,
++            tooltip,
++            mouse_state,
++            action,
++            style,
++            side,
++            joined,
++        } = self;
++        let appearance = Appearance::as_ref(app);
++        Hoverable::new(mouse_state.clone(), move |state| {
++            // Without the delay, which is only for the tooltip.
++            let is_hovered = state.is_mouse_over_element();
++            let (text, background) = if is_hovered {
++                (style.hovered_text, style.hovered_background)
++            } else {
++                (style.text, style.background)
++            };
++            let (label, padding) = match label {
++                ButtonLabel::Text(label) => (
++                    Text::new_inline(label, appearance.ui_font_family(), FONT_SIZE)
++                        .with_color(text)
++                        .with_style(Properties::default().weight(style.weight))
++                        .with_selectable(false)
++                        .finish(),
++                    BUTTON_PADDING,
++                ),
++                ButtonLabel::Icon(icon) => (
++                    ConstrainedBox::new(icon.to_warpui_icon(text.into()).finish())
++                        .with_width(ICON_SIZE)
++                        .with_height(ICON_SIZE)
++                        .finish(),
++                    (BUTTON_HEIGHT - 2. - ICON_SIZE) / 2.,
++                ),
++            };
++            let content = Flex::row()
++                .with_cross_axis_alignment(CrossAxisAlignment::Center)
++                .with_child(label)
++                .finish();
++            let radius = Radius::Pixels(CORNER_RADIUS);
++            let (corners, border) = match joined {
++                None => (CornerRadius::with_all(radius), Border::all(1.)),
++                Some(PopupSide::Left) => (CornerRadius::with_right(radius), Border::all(1.)),
++                // The other button draws the line between them.
++                Some(PopupSide::Right) => (
++                    CornerRadius::with_left(radius),
++                    Border::new(1.).with_sides(true, true, true, false),
++                ),
++            };
++            // The border is outside of the box.
++            let button = Container::new(
++                ConstrainedBox::new(content)
++                    .with_height(BUTTON_HEIGHT - 2.)
++                    .finish(),
++            )
++            .with_horizontal_padding(padding)
++            .with_background_color(background)
++            .with_border(border.with_border_color(style.border))
++            .with_corner_radius(corners)
++            .finish();
++
++            match tooltip.filter(|_| state.is_hovered()) {
++                Some(tooltip) => {
++                    let tooltip = appearance.ui_builder().tool_tip(tooltip).build().finish();
++                    let mut stack = Stack::new().with_child(button);
++                    stack.add_positioned_overlay_child(
++                        ConstrainedBox::new(tooltip)
++                            .with_max_width(TOOLTIP_MAX_WIDTH)
++                            .finish(),
++                        side.above(),
++                    );
++                    stack.finish()
++                }
++                None => button,
++            }
++        })
++        .with_hover_in_delay(TOOLTIP_DELAY)
++        .with_cursor(Cursor::PointingHand)
++        .on_click({
++            let mouse_state = mouse_state.clone();
++            move |ctx, _, _| {
++                ctx.dispatch_typed_action(action.clone());
++                // The tooltip would cover the prompt that has just been typed.
++                if let Ok(mut state) = mouse_state.lock() {
++                    state.reset_interaction_state();
++                }
++            }
++        })
++        .on_right_click(|ctx, _, _| ctx.dispatch_typed_action(CommandBarAction::OpenEditor))
++        .finish()
++    }
++}
++
++impl TerminalView {
++    pub(super) fn handle_command_bar_event(
++        &mut self,
++        event: &CommandBarEvent,
++        ctx: &mut ViewContext<Self>,
++    ) {
++        self.redetermine_global_focus(ctx);
++        if let CommandBarEvent::TypePrompt(prompt) = event {
++            self.type_prompt_for_cli_agent(prompt, ctx);
++        }
++    }
++
++    /// Types the prompt into the input of the agent that runs here, without sending it. If there
++    /// is a number in it, the cursor ends up behind the number.
++    fn type_prompt_for_cli_agent(&mut self, prompt: &str, ctx: &mut ViewContext<Self>) {
++        let is_agent_running = self.has_active_cli_agent_session(ctx)
++            && self
++                .model
++                .lock()
++                .block_list()
++                .active_block()
++                .is_active_and_long_running();
++        // A line break would send the prompt. There are none in what was read from the file; this
++        // is the last check.
++        if !is_agent_running || prompt.chars().any(char::is_control) {
++            return;
++        }
++        self.write_user_bytes_to_pty(prompt.as_bytes().to_vec(), ctx);
++
++        let steps_back = saved_prompts::chars_after_number(prompt);
++        if steps_back > 0 {
++            ctx.spawn(Timer::after(CURSOR_DELAY), move |me, _, ctx| {
++                if me.has_active_cli_agent_session(ctx) {
++                    me.write_user_bytes_to_pty(CURSOR_LEFT.repeat(steps_back).into_bytes(), ctx);
++                }
++            });
++        }
++    }
++}
+diff --git a/app/src/terminal/view/command_bar/saved_prompts.rs b/app/src/terminal/view/command_bar/saved_prompts.rs
+new file mode 100644
+index 0000000..9e452f2
+--- /dev/null
++++ b/app/src/terminal/view/command_bar/saved_prompts.rs
+@@ -0,0 +1,219 @@
++//! Prompts that the user has saved for their agents, in `komande.json` in the local config
++//! directory. They are edited outside of the app, on a local web page; here they are only read.
++
++use std::collections::BTreeMap;
++
++use pathfinder_color::ColorU;
++use serde::Deserialize;
++
++const FILE_NAME: &str = "komande.json";
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct SavedPrompt {
++    pub label: String,
++    pub text: String,
++}
++
++/// What the bar shows for one agent.
++#[derive(Clone, Debug, PartialEq)]
++pub(super) struct AgentPrompts {
++    /// The agent's name in the file. `None` if the user has not saved anything for it yet.
++    pub name: Option<String>,
++    /// Color of the step that comes next.
++    pub color: ColorU,
++    /// Agents that leave messages for this one.
++    pub senders: Vec<String>,
++    /// Prompts in the order in which they are sent during a day.
++    pub steps: Vec<SavedPrompt>,
++    /// Prompts that are the same for all agents.
++    pub common: Vec<SavedPrompt>,
++}
++
++impl AgentPrompts {
++    /// The step that follows the one that was sent as `query`. `None` if it is not one of the
++    /// steps. Of several equal steps it is the one closest to `next_step`.
++    pub(super) fn step_after(&self, query: &str, next_step: usize) -> Option<usize> {
++        // The step before `next_step` is first: a click has already moved past it.
++        let start = next_step.saturating_sub(1).min(self.steps.len());
++        (start..self.steps.len())
++            .chain(0..start)
++            .find(|index| is_same_prompt(query, &self.steps[*index].text))
++            .map(|index| index + 1)
++    }
++}
++
++/// The file's contents. The keys are those of the page that writes it.
++#[derive(Deserialize)]
++struct PromptFile {
++    #[serde(default, rename = "svi")]
++    common: Vec<PromptEntry>,
++    #[serde(default, rename = "agenti")]
++    agents: BTreeMap<String, AgentEntry>,
++}
++
++#[derive(Deserialize)]
++struct PromptEntry {
++    #[serde(default, rename = "naziv")]
++    label: String,
++    #[serde(default, rename = "tekst")]
++    text: String,
++}
++
++#[derive(Default, Deserialize)]
++struct AgentEntry {
++    #[serde(default, rename = "boja")]
++    color: String,
++    #[serde(default, rename = "od")]
++    senders: Vec<String>,
++    #[serde(default, rename = "koraci")]
++    steps: Vec<PromptEntry>,
++}
++
++/// The prompts of the first of `names` that is in the file, or only the common ones if none is.
++/// `None` without a readable file.
++pub(super) fn load(names: &[String]) -> Option<AgentPrompts> {
++    let path = warp_core::paths::config_local_dir().join(FILE_NAME);
++    let contents = std::fs::read_to_string(path).ok()?;
++    match parse(&contents, names) {
++        Ok(prompts) => Some(prompts),
++        Err(err) => {
++            log::warn!("Ignoring invalid {FILE_NAME}: {err}");
++            None
++        }
++    }
++}
++
++fn parse(contents: &str, names: &[String]) -> serde_json::Result<AgentPrompts> {
++    let PromptFile { common, mut agents } = serde_json::from_str(contents)?;
++    let name = names.iter().find_map(|name| {
++        let wanted = words(name);
++        agents
++            .keys()
++            .find(|key| !wanted.is_empty() && words(key) == wanted)
++            .cloned()
++    });
++    let agent = name
++        .as_ref()
++        .and_then(|name| agents.remove(name))
++        .unwrap_or_default();
++    Ok(AgentPrompts {
++        name,
++        color: parse_color(&agent.color).unwrap_or(ColorU::new(0x9a, 0xa3, 0xaa, 0xff)),
++        senders: agent
++            .senders
++            .iter()
++            .map(|sender| clean(sender))
++            .filter(|sender| !sender.is_empty())
++            .collect(),
++        steps: saved_prompts(agent.steps),
++        common: saved_prompts(common),
++    })
++}
++
++/// Entries without a label or a text are still being written.
++fn saved_prompts(entries: Vec<PromptEntry>) -> Vec<SavedPrompt> {
++    entries
++        .into_iter()
++        .map(|entry| SavedPrompt {
++            label: clean(&entry.label),
++            text: clean(&entry.text),
++        })
++        .filter(|prompt| !prompt.label.is_empty() && !prompt.text.is_empty())
++        .collect()
++}
++
++/// Control characters would be keys in the agent's terminal: a line break would send the prompt.
++fn clean(text: &str) -> String {
++    let text: String = text
++        .chars()
++        .map(|c| {
++            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
++                ' '
++            } else {
++                c
++            }
++        })
++        .collect();
++    text.trim().to_owned()
++}
++
++fn parse_color(value: &str) -> Option<ColorU> {
++    let hex = value.strip_prefix('#').filter(|hex| hex.len() == 6)?;
++    let value = u32::from_str_radix(hex, 16).ok()?;
++    Some(ColorU::from_u32((value << 8) | 0xff))
++}
++
++/// The words of a name regardless of case, dashes and order, so that `VISUAL GROK` is the same
++/// agent as `grok-visual`.
++fn words(name: &str) -> Vec<String> {
++    let name = name.to_lowercase();
++    let mut words: Vec<String> = name
++        .split(|c: char| !c.is_alphanumeric() && c != '_')
++        .filter(|word| !word.is_empty())
++        .map(str::to_owned)
++        .collect();
++    words.sort();
++    words
++}
++
++/// Whether the agent's report of what the user sent is this prompt. Numbers may differ, because
++/// the user changes them before sending, and the end of a long report is cut off.
++fn is_same_prompt(query: &str, text: &str) -> bool {
++    let text = without_numbers(text);
++    if without_numbers(query) == text {
++        return true;
++    }
++    query.trim_end().strip_suffix("...").is_some_and(|start| {
++        // The cut can go through the middle of a character.
++        let start = without_numbers(start.trim_end_matches('\u{fffd}'));
++        !start.is_empty() && text.starts_with(&start)
++    })
++}
++
++/// The text in lowercase, with single spaces and `#` in place of every number.
++fn without_numbers(text: &str) -> String {
++    let mut result = String::with_capacity(text.len());
++    for word in text.split_whitespace() {
++        if !result.is_empty() {
++            result.push(' ');
++        }
++        let mut in_number = false;
++        for c in word.chars() {
++            if !c.is_ascii_digit() {
++                result.extend(c.to_lowercase());
++            } else if !in_number {
++                result.push('#');
++            }
++            in_number = c.is_ascii_digit();
++        }
++    }
++    result
++}
++
++/// The number of characters behind the first number that stands on its own, which is what the user
++/// may want to change before sending. Zero if there is none.
++pub(super) fn chars_after_number(text: &str) -> usize {
++    let chars: Vec<char> = text.chars().collect();
++    let belongs_to_word =
++        |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric() || "_-\\/:".contains(*c));
++    let mut index = 0;
++    while index < chars.len() {
++        let start = index;
++        while chars.get(index).is_some_and(char::is_ascii_digit) {
++            index += 1;
++        }
++        if index == start {
++            index += 1;
++            continue;
++        }
++        let before = start.checked_sub(1).and_then(|before| chars.get(before));
++        if !belongs_to_word(before) && !belongs_to_word(chars.get(index)) {
++            return chars.len() - index;
++        }
++    }
++    0
++}
++
++#[cfg(test)]
++#[path = "saved_prompts_tests.rs"]
++mod tests;
+diff --git a/app/src/terminal/view/command_bar/saved_prompts_tests.rs b/app/src/terminal/view/command_bar/saved_prompts_tests.rs
+new file mode 100644
+index 0000000..c7a5a33
+--- /dev/null
++++ b/app/src/terminal/view/command_bar/saved_prompts_tests.rs
+@@ -0,0 +1,74 @@
++use super::*;
++
++const FILE: &str = r##"{
++    "svi": [{"naziv": "/clear", "tekst": "/clear"}, {"naziv": "", "tekst": "x"}],
++    "agenti": {
++        "number-one": {
++            "boja": "#e8963c",
++            "od": ["second", " "],
++            "koraci": [
++                {"naziv": "color", "tekst": "/color orange"},
++                {"naziv": "new", "tekst": "you have 10 new\r\nthings, do them"},
++                {"naziv": "unfinished", "tekst": " "},
++                {"naziv": "end", "tekst": "/exit"}
++            ]
++        },
++        "second": {}
++    }
++}"##;
++
++fn prompts(names: &[&str]) -> AgentPrompts {
++    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
++    parse(FILE, &names).unwrap()
++}
++
++#[test]
++fn finds_agent_by_words_of_first_known_name() {
++    assert_eq!(
++        prompts(&["unknown", "ONE number"]).name.as_deref(),
++        Some("number-one")
++    );
++    assert_eq!(prompts(&["second"]).name.as_deref(), Some("second"));
++    assert_eq!(prompts(&["number"]).name, None);
++    assert_eq!(prompts(&["", "--"]).name, None);
++}
++
++#[test]
++fn unknown_agent_has_only_common_prompts() {
++    let prompts = prompts(&["unknown"]);
++    assert!(prompts.steps.is_empty() && prompts.senders.is_empty());
++    assert_eq!(prompts.common.len(), 1);
++}
++
++#[test]
++fn control_characters_never_reach_the_terminal() {
++    let prompts = prompts(&["number-one"]);
++    assert_eq!(prompts.steps.len(), 3);
++    assert_eq!(prompts.steps[1].text, "you have 10 new  things, do them");
++    assert_eq!(prompts.senders, ["second"]);
++    assert_eq!(clean("a\u{1b}[A\u{7f}\u{9b}\u{2028}č\t"), "a [A   č");
++}
++
++#[test]
++fn next_step_follows_what_was_sent() {
++    let prompts = prompts(&["number-one"]);
++    assert_eq!(
++        prompts.step_after("You have 7 new things, do them", 0),
++        Some(2)
++    );
++    assert_eq!(prompts.step_after("you have 125 ne...", 2), Some(2));
++    assert_eq!(prompts.step_after("/color orange", 3), Some(1));
++    assert_eq!(prompts.step_after("/exit", 99), Some(3));
++    assert_eq!(prompts.step_after("something else", 1), None);
++    assert_eq!(prompts.step_after("...", 1), None);
++    assert_eq!(prompts.step_after("", 1), None);
++}
++
++#[test]
++fn cursor_goes_behind_a_number_that_stands_on_its_own() {
++    assert_eq!(chars_after_number("imaš 10 novih č"), 8);
++    assert_eq!(chars_after_number("odradi 3"), 0);
++    assert_eq!(chars_after_number("odradi 3."), 1);
++    assert_eq!(chars_after_number(r"v2 C:\2026\x 2026-12-28 4 a"), 2);
++    assert_eq!(chars_after_number("/exit"), 0);
++}

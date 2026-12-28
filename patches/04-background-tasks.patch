@@ -1,0 +1,214 @@
+diff --git a/app/src/terminal/cli_agent_sessions/event/mod.rs b/app/src/terminal/cli_agent_sessions/event/mod.rs
+index 6a435c3..cc2af85 100644
+--- a/app/src/terminal/cli_agent_sessions/event/mod.rs
++++ b/app/src/terminal/cli_agent_sessions/event/mod.rs
+@@ -52,6 +52,9 @@ pub struct CLIAgentEventPayload {
+     /// wakes the agent again when any of them completes or fires, so a stop with pending work is
+     /// a pause, not the end of the session. `None` when the plugin predates this field.
+     pub pending_background_work_count: Option<u32>,
++    /// The part of `pending_background_work_count` that is running right now, without the
++    /// scheduled wakeups.
++    pub background_task_count: Option<u32>,
+ }
+ 
+ impl CLIAgentEventPayload {
+diff --git a/app/src/terminal/cli_agent_sessions/event/v1.rs b/app/src/terminal/cli_agent_sessions/event/v1.rs
+index f8d9142..f33d63a 100644
+--- a/app/src/terminal/cli_agent_sessions/event/v1.rs
++++ b/app/src/terminal/cli_agent_sessions/event/v1.rs
+@@ -61,6 +61,7 @@ pub(super) fn parse(body: &str) -> Option<CLIAgentEvent> {
+             plugin_version: raw.plugin_version,
+             error_type: raw.error_type,
+             pending_background_work_count,
++            background_task_count: raw.background_task_count,
+         },
+         source: CLIAgentEventSource::RichPlugin,
+     })
+diff --git a/app/src/terminal/cli_agent_sessions/mod.rs b/app/src/terminal/cli_agent_sessions/mod.rs
+index 0d2f439..de8d32a 100644
+--- a/app/src/terminal/cli_agent_sessions/mod.rs
++++ b/app/src/terminal/cli_agent_sessions/mod.rs
+@@ -76,6 +76,9 @@ pub struct CLIAgentSessionContext {
+     pub summary: Option<String>,
+     pub query: Option<String>,
+     pub response: Option<String>,
++    /// Whether the agent has answered but left tasks running in the background. It wakes itself
++    /// with a new prompt when they finish. Scheduled wakeups alone do not count.
++    pub has_background_tasks: bool,
+ }
+ 
+ /// State of the rich input editor for composing a prompt to send to a CLI agent.
+@@ -235,6 +238,7 @@ impl CLIAgentSession {
+             CLIAgentEventType::PromptSubmit => {
+                 self.session_context.query = event.payload.query.clone();
+                 self.session_context.response = None;
++                self.session_context.has_background_tasks = false;
+                 self.clear_permission_scoped_state();
+                 CLIAgentSessionStatus::InProgress
+             }
+@@ -249,6 +253,10 @@ impl CLIAgentSession {
+                 self.session_context.query = event.payload.query.clone();
+                 self.session_context.response = event.payload.response.clone();
+                 self.clear_permission_scoped_state();
++                self.session_context.has_background_tasks = event
++                    .payload
++                    .background_task_count
++                    .is_some_and(|count| count > 0);
+                 // The answer is ready even if background work or a schedule may wake the agent
+                 // again later; otherwise an agent with a standing schedule never looks done.
+                 CLIAgentSessionStatus::Success
+@@ -299,6 +307,7 @@ impl CLIAgentSession {
+             CLIAgentEventType::IdlePrompt => return None,
+             CLIAgentEventType::SessionStart => {
+                 self.plugin_version = event.payload.plugin_version.clone();
++                self.session_context.has_background_tasks = false;
+                 // Registration assumes the agent is working. Before the first prompt it is idle.
+                 if self.session_context.query.is_none() {
+                     self.status = CLIAgentSessionStatus::Success;
+diff --git a/app/src/terminal/cli_agent_sessions/mod_tests.rs b/app/src/terminal/cli_agent_sessions/mod_tests.rs
+index 914132f..a952f8e 100644
+--- a/app/src/terminal/cli_agent_sessions/mod_tests.rs
++++ b/app/src/terminal/cli_agent_sessions/mod_tests.rs
+@@ -852,20 +852,35 @@ fn needs_input_is_ignored_in_the_desktop_app() {
+ }
+ 
+ #[test]
+-fn stop_with_pending_background_work_keeps_session_in_progress() {
++fn stop_with_background_tasks_succeeds_and_remembers_them() {
+     let body = r#"{"v":1,"agent":"claude","event":"stop","query":"build it","response":"Build started in the background.","background_task_count":1,"session_cron_count":2}"#;
+     let event = parse_event(Some("warp://cli-agent"), body).unwrap();
+     assert_eq!(event.payload.pending_background_work_count, Some(3));
+     assert!(event.payload.has_pending_background_work());
+     let mut session = cli_agent_session(CLIAgentSessionStatus::InProgress, true);
+ 
+-    assert_eq!(session.apply_event(&event), None);
++    assert_eq!(
++        session.apply_event(&event),
++        Some(CLIAgentSessionStatus::Success)
++    );
+ 
+-    assert_eq!(session.status, CLIAgentSessionStatus::InProgress);
++    assert!(session.session_context.has_background_tasks);
+     assert_eq!(
+         session.session_context.response.as_deref(),
+         Some("Build started in the background.")
+     );
++
++    let body = r#"{"v":1,"agent":"claude","event":"prompt_submit","query":"built"}"#;
++    session.apply_event(&parse_event(Some("warp://cli-agent"), body).unwrap());
++    assert!(!session.session_context.has_background_tasks);
++}
++
++#[test]
++fn schedules_alone_are_not_background_tasks() {
++    let body = r#"{"v":1,"agent":"claude","event":"stop","background_task_count":0,"session_cron_count":1}"#;
++    let mut session = cli_agent_session(CLIAgentSessionStatus::InProgress, true);
++    session.apply_event(&parse_event(Some("warp://cli-agent"), body).unwrap());
++    assert!(!session.session_context.has_background_tasks);
+ }
+ 
+ #[test]
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index 9e2bdac..2d4315a 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -182,7 +182,7 @@ impl Default for SidebarStyle {
+             idle_title_opacity: 50,
+             idle_group_title_opacity: 70,
+             icon_size: 26.,
+-            working_indicator: WorkingIndicator::Ring,
++            working_indicator: WorkingIndicator::Dots,
+             ring_color: rgb(0xffc24d),
+             ring_thickness: 2.5,
+             ring_gap: 1.5,
+diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
+index da8c2ff..679e4f0 100644
+--- a/app/src/workspace/view/vertical_tabs.rs
++++ b/app/src/workspace/view/vertical_tabs.rs
+@@ -2836,6 +2836,7 @@ struct GroupAgents {
+     /// The first agent in the group, which stands for the whole group.
+     icon: SummaryPaneKind,
+     is_working: bool,
++    has_background_tasks: bool,
+     badge: Option<ConversationStatus>,
+     has_unread_activity: bool,
+ }
+@@ -2849,6 +2850,7 @@ fn group_agents(
+     let mut icon = None;
+     let mut statuses = Vec::new();
+     let mut has_unread_activity = false;
++    let mut has_background_tasks = false;
+     for (tab_index, _) in members {
+         let pane_group = workspace.tabs[*tab_index].pane_group.as_ref(app);
+         for pane_id in pane_group.visible_pane_ids() {
+@@ -2873,6 +2875,7 @@ fn group_agents(
+             statuses.extend(status);
+             has_unread_activity |=
+                 has_unread_activity_for_terminal_view(terminal_view.id(), app);
++            has_background_tasks |= has_background_tasks_for_terminal_view(terminal_view.id(), app);
+         }
+     }
+ 
+@@ -2897,6 +2900,7 @@ fn group_agents(
+     Some(GroupAgents {
+         icon: icon?,
+         is_working,
++        has_background_tasks,
+         badge,
+         has_unread_activity,
+     })
+@@ -2971,7 +2975,9 @@ fn render_grouped_tabs_header(
+     let title_element = render_row_title_line(
+         title_element,
+         false,
+-        !show_action_buttons && collapsed_agents.is_some_and(|agents| agents.is_working),
++        !show_action_buttons
++            && collapsed_agents
++                .is_some_and(|agents| agents.is_working || agents.has_background_tasks),
+         !show_action_buttons && collapsed_agents.is_some_and(|agents| agents.has_unread_activity),
+         None,
+         theme,
+@@ -3558,23 +3564,32 @@ fn resolve_icon_with_status_variant(
+     }
+ }
+ 
++fn has_background_tasks_for_terminal_view(terminal_view_id: EntityId, app: &AppContext) -> bool {
++    CLIAgentSessionsModel::as_ref(app)
++        .session(terminal_view_id)
++        .is_some_and(|session| session.session_context.has_background_tasks)
++}
++
++/// Whether the agent is answering, or has answered but still has tasks running in the background.
+ fn is_agent_working(typed: &TypedPane<'_>, app: &AppContext) -> bool {
+     let TypedPane::Terminal(terminal_pane) = typed else {
+         return false;
+     };
+     let terminal_view = terminal_pane.terminal_view(app);
+-    matches!(
+-        terminal_view_agent_icon_variant(terminal_view.as_ref(app), app),
+-        Some(
+-            IconWithStatusVariant::OzAgent {
+-                status: Some(ConversationStatus::InProgress),
+-                ..
+-            } | IconWithStatusVariant::CLIAgent {
+-                status: Some(ConversationStatus::InProgress),
+-                ..
+-            }
++    let terminal_view = terminal_view.as_ref(app);
++    has_background_tasks_for_terminal_view(terminal_view.id(), app)
++        || matches!(
++            terminal_view_agent_icon_variant(terminal_view, app),
++            Some(
++                IconWithStatusVariant::OzAgent {
++                    status: Some(ConversationStatus::InProgress),
++                    ..
++                } | IconWithStatusVariant::CLIAgent {
++                    status: Some(ConversationStatus::InProgress),
++                    ..
++                }
++            )
+         )
+-    )
+ }
+ 
+ fn has_unread_activity(typed: &TypedPane<'_>, app: &AppContext) -> bool {

@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: check = only compile, test = UI framework tests, build = make the program
+        description: check = only compile, test = UI framework tests, test-app = tests of the patched parts of the app, build = make the program
         type: choice
-        options: [check, test, build]
+        options: [check, test, test-app, build]
         default: check
       profile:
         description: rlto = what Warp ships (ThinLTO), release = faster build, less memory
@@ -40,6 +40,8 @@ env:
   # No debug info: less memory and disk on a standard runner
   CARGO_PROFILE_RLTO_DEBUG: '0'
   CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '5'
   CARGO_TERM_COLOR: never
@@ -126,6 +128,13 @@ jobs:
         run: |
           Set-Location $env:SRC
           cargo test --locked -p warpui_core --lib --target $env:TARGET
+          exit $LASTEXITCODE
+
+      - name: Tests of the patched parts of the app
+        if: inputs.mode == 'test-app'
+        run: |
+          Set-Location $env:SRC
+          cargo test --locked -p warp --lib --features $env:FEATURES --target $env:TARGET -- command_bar cli_agent_sessions
           exit $LASTEXITCODE
 
       - name: Build

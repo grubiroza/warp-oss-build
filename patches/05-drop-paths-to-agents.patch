@@ -1,0 +1,36 @@
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index ac4fa0c..2118660 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -26967,7 +26967,10 @@ impl TerminalView {
+         // typed into the agent's prompt. When the rich input is open we leave
+         // the existing chip-attach flow alone, since that's where the user
+         // explicitly asked the drop to land.
+-        if !image_filepaths.is_empty()
++        // Not on Windows: the clipboard there does not take images, so the agent would get nothing
++        // and the user would lose what they had copied. The path is typed instead (see below).
++        if !cfg!(windows)
++            && !image_filepaths.is_empty()
+             && image_filepaths.len() == paths.len()
+             && is_in_long_running_command
+             && self.has_active_cli_agent_session(ctx)
+@@ -27008,12 +27011,14 @@ impl TerminalView {
+             // For long-running commands in MSYS2/Git Bash on Windows, skip
+             // conversion and shell escaping. Executables in git bash
+             // aren't git bash _specific_, they still expect paths in
+-            // the native windows format.
+-            let is_msys2_long_running = cfg!(windows)
++            // the native windows format. The same goes for a CLI agent in any
++            // shell: it reads the path as text, not as a shell argument.
++            let expects_plain_windows_paths = cfg!(windows)
+                 && !session.is_wsl()
+-                && session.shell_family() == ShellFamily::Posix
+-                && is_in_long_running_command;
+-            if is_msys2_long_running {
++                && is_in_long_running_command
++                && (session.shell_family() == ShellFamily::Posix
++                    || self.has_active_cli_agent_session(ctx));
++            if expects_plain_windows_paths {
+                 let input = warpui::clipboard_utils::escaped_paths_str(paths, None);
+                 self.typed_characters_on_terminal(&input, ctx);
+                 return;
