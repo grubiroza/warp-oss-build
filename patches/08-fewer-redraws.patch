@@ -1,0 +1,337 @@
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index 7671e83..c7048b3 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -2057,6 +2057,16 @@ pub(crate) fn initialize_app(
+         apply_scroll_multiplier(event, ctx);
+     });
+ 
++    ctx.set_min_frame_interval(|ctx, window_id| {
++        let style = crate::ui_components::sidebar_style::current();
++        let fps = if ctx.windows().active_window() == Some(window_id) {
++            style.max_fps
++        } else {
++            style.max_fps_unfocused
++        };
++        std::time::Duration::from_secs_f32(1. / fps)
++    });
++
+     // Rewrite recognized Warp web URLs (sessions, Drive, settings, home) into local
+     // intent URLs when possible so they open directly in the desktop app.
+     ctx.set_before_open_url(|url_str, _ctx| {
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index 6ecfdac..4f8c93b 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -186,7 +186,7 @@ use warp_terminal::model::escape_sequences::{
+ };
+ use warp_terminal::model::grid::grid_handler::{FragmentBoundary, TermMode};
+ use warp_terminal::model::index::{Point, Side};
+-use warp_terminal::model::mouse::MouseState;
++use warp_terminal::model::mouse::{MouseButton, MouseState};
+ use warp_terminal::model::secrets::{ObfuscateSecrets, RespectObfuscatedSecrets, SecretHandle};
+ use warp_terminal::model::selection::{ExpandedSelectionRange, SelectAction, SelectionDirection};
+ use warp_terminal::model::{BlockId, BlockIndex};
+@@ -544,6 +544,7 @@ use crate::terminal::{
+     terminal_size_element::TerminalSizeElement,
+ };
+ use crate::throttle::throttle;
++use crate::ui_components::sidebar_style;
+ use crate::util::bindings::{
+     CustomAction, custom_tag_to_keystroke, keybinding_name_to_display_string,
+     keybinding_name_to_keystroke, set_custom_keybinding,
+@@ -637,6 +638,9 @@ pub const MAX_WAKEUPS_PER_SECOND: u64 = 60;
+ pub const WAKEUP_THROTTLE_PERIOD: Duration =
+     Duration::from_micros(1000 * 1000 / MAX_WAKEUPS_PER_SECOND);
+ 
++/// How long after the last key an agent's output is still shown without delay.
++const USER_INPUT_PERIOD: Duration = Duration::from_secs(1);
++
+ pub const EXECUTE_PENDING_COMMAND_DELAY: Duration = Duration::from_millis(100);
+ 
+ pub const WARP_PROMPT_HEIGHT_LINES: f32 = 0.9;
+@@ -2916,6 +2920,11 @@ pub struct TerminalView {
+     cli_subagent_controller: ModelHandle<CLISubagentController>,
+     use_agent_footer: ViewHandle<UseAgentToolbar>,
+     command_bar: ViewHandle<CommandBar>,
++    /// The cell in which the program was last told that the mouse is.
++    last_alt_mouse_move: Option<Point>,
++    last_user_input: Option<Instant>,
++    last_output_redraw: Option<Instant>,
++    is_output_redraw_delayed: bool,
+ 
+     agent_view_controller: ModelHandle<AgentViewController>,
+     agent_view_back_button: ViewHandle<ActionButton>,
+@@ -4536,6 +4545,10 @@ impl TerminalView {
+             cli_subagent_controller,
+             use_agent_footer: use_agent_button_bar,
+             command_bar,
++            last_alt_mouse_move: None,
++            last_user_input: None,
++            last_output_redraw: None,
++            is_output_redraw_delayed: false,
+             agent_view_controller,
+             agent_view_back_button,
+             orchestration_pill_bar,
+@@ -10062,6 +10075,7 @@ impl TerminalView {
+             }
+         }
+ 
++        self.last_user_input = Some(Instant::now());
+         let bytes = data.into();
+         let bytes_vec = bytes.to_vec();
+         self.clear_selected_blocks(ctx);
+@@ -10264,6 +10278,38 @@ impl TerminalView {
+     /// This function is invoked every time there is some form of view event
+     /// such as a state change or terminal wakeup to update the view context.
+     fn handle_terminal_wakeup(&mut self, _: (), ctx: &mut ViewContext<Self>) {
++        if self.is_output_redraw_delayed {
++            return;
++        }
++        let wait = self.agent_output_delay(ctx);
++        if wait.is_zero() {
++            self.redraw_after_output(ctx);
++            return;
++        }
++        self.is_output_redraw_delayed = true;
++        ctx.spawn(Timer::after(wait), |me, _, ctx| {
++            me.is_output_redraw_delayed = false;
++            me.redraw_after_output(ctx);
++        });
++    }
++
++    /// Agents redraw their screen many times a second while they work. These changes are shown in
++    /// larger steps, except while the user types or scrolls and expects to see the result.
++    fn agent_output_delay(&self, ctx: &AppContext) -> Duration {
++        let is_user_active = self
++            .last_user_input
++            .is_some_and(|input| input.elapsed() < USER_INPUT_PERIOD);
++        if is_user_active || !self.has_active_cli_agent_session(ctx) {
++            return Duration::ZERO;
++        }
++        let step = Duration::from_millis(sidebar_style::current().agent_output_ms);
++        self.last_output_redraw
++            .map(|last_redraw| step.saturating_sub(last_redraw.elapsed()))
++            .unwrap_or_default()
++    }
++
++    fn redraw_after_output(&mut self, ctx: &mut ViewContext<Self>) {
++        self.last_output_redraw = Some(Instant::now());
+         // If find bar is active, we update the matches for the last/active block or the alt screen.
+         if self.find_model.as_ref(ctx).is_find_bar_open() {
+             self.find_model.update(ctx, |find_model, ctx| {
+@@ -18941,10 +18987,33 @@ impl TerminalView {
+     }
+ 
+     fn alt_mouse_action(&mut self, mouse_state: &MouseState, ctx: &mut ViewContext<Self>) {
++        let is_move = matches!(mouse_state.button(), MouseButton::Move);
++        // The mouse moves by pixels, but programs only learn about cells.
++        let cell = mouse_state.maybe_point().filter(|_| is_move);
++        if is_move && self.last_alt_mouse_move == cell {
++            return;
++        }
++        self.last_alt_mouse_move = cell;
++
+         let escape_sequences = mouse_state
+             .to_escape_sequence(self.model.lock().deref())
+             .unwrap();
+-        self.write_user_bytes_to_pty(escape_sequences, ctx);
++        if !is_move {
++            self.write_user_bytes_to_pty(escape_sequences, ctx);
++            return;
++        }
++        // Unlike a key, a move changes nothing here. If the program reacts to it, that is output.
++        if self
++            .model
++            .lock()
++            .block_list()
++            .active_block()
++            .is_agent_in_control()
++        {
++            return;
++        }
++        self.write_to_pty(escape_sequences.clone(), ctx);
++        self.emit_non_editor_typed_event(escape_sequences, ctx);
+     }
+ 
+     fn alt_select(&mut self, arg: &SelectAction<Point>, ctx: &mut ViewContext<Self>) {
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index 1bec507..2b89be0 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -1,6 +1,6 @@
+-//! Look of agent rows in the vertical tabs panel. Every value can be overridden in
+-//! `sidebar_style.json` in the local config directory; the file is re-read while the app runs,
+-//! so colors, sizes and speed can be tuned without rebuilding.
++//! Look of agent rows in the vertical tabs panel, and how often windows are drawn. Every value can
++//! be overridden in `sidebar_style.json` in the local config directory; the file is re-read while
++//! the app runs, so colors, sizes and speed can be tuned without rebuilding.
+ 
+ use std::path::PathBuf;
+ use std::time::{Duration, SystemTime};
+@@ -135,6 +135,13 @@ pub(crate) struct SidebarStyle {
+     /// Badge of an agent that waits for an answer.
+     pub blocked_background: ColorU,
+     pub blocked_icon: ColorU,
++    /// How many frames per second a window draws at most.
++    pub max_fps: f32,
++    /// Used instead of `max_fps` while another app has the focus.
++    pub max_fps_unfocused: f32,
++    /// While an agent works and the user does not type, its output is shown in steps of this
++    /// length.
++    pub agent_output_ms: u64,
+ }
+ 
+ impl SidebarStyle {
+@@ -210,6 +217,9 @@ impl Default for SidebarStyle {
+             done_icon: ColorU::new(0x10, 0x23, 0x1a, 0xff),
+             blocked_background: rgb(0xf5d547),
+             blocked_icon: rgb(0x2b2410),
++            max_fps: 100.,
++            max_fps_unfocused: 30.,
++            agent_output_ms: 66,
+         }
+     }
+ }
+@@ -275,6 +285,9 @@ struct StyleFile {
+     done_icon: Option<String>,
+     blocked_background: Option<String>,
+     blocked_icon: Option<String>,
++    max_fps: Option<f32>,
++    max_fps_unfocused: Option<f32>,
++    agent_output_ms: Option<u64>,
+ }
+ 
+ impl StyleFile {
+@@ -342,6 +355,17 @@ impl StyleFile {
+             done_icon: color(self.done_icon, default.done_icon),
+             blocked_background: color(self.blocked_background, default.blocked_background),
+             blocked_icon: color(self.blocked_icon, default.blocked_icon),
++            max_fps: size(self.max_fps, default.max_fps, 10., 1_000.),
++            max_fps_unfocused: size(
++                self.max_fps_unfocused,
++                default.max_fps_unfocused,
++                5.,
++                1_000.,
++            ),
++            agent_output_ms: self
++                .agent_output_ms
++                .unwrap_or(default.agent_output_ms)
++                .min(1_000),
+         }
+     }
+ }
+diff --git a/crates/warpui_core/src/core/app.rs b/crates/warpui_core/src/core/app.rs
+index 595c0fb..8098ee8 100644
+--- a/crates/warpui_core/src/core/app.rs
++++ b/crates/warpui_core/src/core/app.rs
+@@ -595,6 +595,8 @@ pub type DrawFrameErrorCallback = dyn Fn(&mut AppContext, WindowId);
+ 
+ pub type FrameDrawnCallback = dyn Fn(&mut AppContext, WindowId);
+ 
++pub type MinFrameInterval = dyn Fn(&AppContext, WindowId) -> Duration;
++
+ pub type BeforeOpenUrlCallback = dyn Fn(&str, &AppContext) -> String;
+ 
+ pub struct AppContext {
+@@ -665,6 +667,11 @@ pub struct AppContext {
+     repaint_tasks: HashMap<TaskId, RepaintTask>,
+     /// When the latest scene of a window has to be painted again, if it is animated.
+     next_repaints: HashMap<WindowId, Instant>,
++    /// When the latest scene of a window was built.
++    last_frames: HashMap<WindowId, Instant>,
++    /// Redraws that wait until enough time has passed since the latest scene.
++    delayed_redraws: HashMap<WindowId, ForegroundTask>,
++    min_frame_interval: Option<Rc<MinFrameInterval>>,
+ 
+     /// A channel used in tests that receives messages whenever a task
+     /// completes.
+@@ -827,6 +834,9 @@ impl AppContext {
+             notify_tasks: Default::default(),
+             repaint_tasks: Default::default(),
+             next_repaints: Default::default(),
++            last_frames: Default::default(),
++            delayed_redraws: Default::default(),
++            min_frame_interval: None,
+             spawned_futures: Default::default(),
+             #[cfg(test)]
+             task_done: async_channel::unbounded(),
+@@ -1213,6 +1223,52 @@ impl AppContext {
+         self.first_frame_callback = Some(Box::new(callback));
+     }
+ 
++    /// Sets the shortest time between two frames of a window. Without it every change is drawn
++    /// right away, for example every single one of the hundreds of mouse moves per second.
++    pub fn set_min_frame_interval<F: 'static + Fn(&AppContext, WindowId) -> Duration>(
++        &mut self,
++        interval: F,
++    ) {
++        self.min_frame_interval = Some(Rc::new(interval));
++    }
++
++    /// Requests a redraw from the OS. The first change after a pause is drawn right away, further
++    /// ones together as soon as the shortest time between two frames has passed.
++    fn request_redraw(&mut self, window_id: WindowId) {
++        if self.delayed_redraws.contains_key(&window_id) {
++            return;
++        }
++        let wait = self
++            .min_frame_interval
++            .clone()
++            .zip(self.last_frames.get(&window_id).copied())
++            .map(|(interval, last_frame)| {
++                (last_frame + interval(self, window_id)).saturating_duration_since(Instant::now())
++            })
++            .unwrap_or_default();
++        if wait.is_zero() {
++            if let Some(window) = self.windows().platform_window(window_id) {
++                window.request_redraw();
++            }
++            return;
++        }
++        let weak_app = self.weak_self.clone();
++        let task = self.foreground.spawn(async move {
++            Timer::after(wait).await;
++            if let Some(app) = weak_app.upgrade() {
++                let mut app = app.borrow_mut();
++                app.delayed_redraws.remove(&window_id);
++                // Something else can have caused a redraw in the meantime.
++                if app.needs_redraw(window_id)
++                    && let Some(window) = app.windows().platform_window(window_id)
++                {
++                    window.request_redraw();
++                }
++            }
++        });
++        self.delayed_redraws.insert(window_id, task);
++    }
++
+     ///  Callback that is called whenever a frame is successfully drawn.
+     pub fn on_frame_drawn<F: 'static + Fn(&mut AppContext, WindowId)>(&mut self, callback: F) {
+         self.frame_drawn_callback = Some(Box::new(callback));
+@@ -2712,7 +2768,7 @@ impl AppContext {
+                         // All we need to do when a window is invalidated is
+                         // request from the OS that it be redrawn.  We'll do all
+                         // of the actual work later.
+-                        window.request_redraw();
++                        ctx.request_redraw(window_id);
+ 
+                         // In tests there's typically no host event loop pumping redraws in
+                         // step with assertions, so build the scene eagerly here. This also
+@@ -2798,6 +2854,8 @@ impl AppContext {
+         self.invalidation_callbacks.remove(&window_id);
+         self.window_invalidations.remove(&window_id);
+         self.next_repaints.remove(&window_id);
++        self.last_frames.remove(&window_id);
++        self.delayed_redraws.remove(&window_id);
+         self.last_observed_active_cursor_positions
+             .remove(&window_id);
+         self.view_parents.remove(&window_id);
+@@ -2950,6 +3008,7 @@ impl AppContext {
+ 
+     /// Builds a new scene for the given window.
+     fn build_scene(&mut self, window_id: WindowId, window: &dyn WindowContext) -> Rc<Scene> {
++        self.last_frames.insert(window_id, Instant::now());
+         let mut scene = Rc::new(Scene::new(
+             window.backing_scale_factor(),
+             self.rendering_config(),

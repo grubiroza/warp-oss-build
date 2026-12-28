@@ -136,7 +136,7 @@ jobs:
           Set-Location $env:SRC
           # app/build.rs copies DLLs into the folder of this profile
           $env:CARGO_FULL_PROFILE = 'debug'
-          cargo test --locked -p warp --lib --features $env:FEATURES --target $env:TARGET -- command_bar cli_agent_sessions
+          cargo test --locked -p warp --lib --features $env:FEATURES --target $env:TARGET -- command_bar cli_agent_sessions current_prompt
           exit $LASTEXITCODE
 
       - name: Build

@@ -1,0 +1,157 @@
+diff --git a/app/src/context_chips/current_prompt.rs b/app/src/context_chips/current_prompt.rs
+index 55b07cb..fd57038 100644
+--- a/app/src/context_chips/current_prompt.rs
++++ b/app/src/context_chips/current_prompt.rs
+@@ -42,6 +42,7 @@ use crate::terminal::session_settings::{
+     SessionSettings, SessionSettingsChangedEvent, ToolbarChipSelection,
+ };
+ use crate::terminal::view::{ContextMenuAction, PromptPart, PromptPosition, TerminalAction};
++use crate::workspace::ActiveSession;
+ 
+ #[cfg(test)]
+ #[path = "current_prompt_tests.rs"]
+@@ -162,6 +163,9 @@ pub struct CurrentPrompt {
+     update_tx: async_channel::Sender<()>,
+     agent_view_controller: Option<WeakModelHandle<AgentViewController>>,
+     terminal_view_id: Option<EntityId>,
++    /// Whether shell commands were left out because nobody sees their results. See
++    /// `should_run_shell_commands`.
++    has_skipped_shell_commands: bool,
+ 
+     /// When set, branch, branch status, and diff stats are populated from
+     /// `GitRepoStatusModel` filesystem events.
+@@ -269,6 +273,7 @@ impl CurrentPrompt {
+             update_tx,
+             agent_view_controller: None,
+             terminal_view_id: None,
++            has_skipped_shell_commands: false,
+             same_line_prompt_enabled: prompt.as_ref(ctx).same_line_prompt_enabled(),
+             separator: prompt.as_ref(ctx).separator(),
+             git_repo_status: None,
+@@ -309,6 +314,12 @@ impl CurrentPrompt {
+                 me.update_states_with_new_context(ctx);
+             }
+         });
++        // Catch up when the user opens the terminal's tab.
++        ctx.observe(&ActiveSession::handle(ctx), |me, _, ctx| {
++            if me.has_skipped_shell_commands && me.should_run_shell_commands(ctx) {
++                me.run_skipped_shell_commands(ctx);
++            }
++        });
+         // A WeakViewHandle is used here to avoid leaking the terminal model
+         let weak_editor_handle = editor.downgrade();
+         ctx.subscribe_to_view(&editor, move |me, _, _, ctx| {
+@@ -674,6 +685,44 @@ impl CurrentPrompt {
+         super::git_branch_on_click::filter_git_branch_on_click_values(values_opt)
+     }
+ 
++    /// Whether the values of chips should be kept up to date with shell commands. Each of them
++    /// starts a shell, every 30 seconds and with every step of an agent. That is only worth it for
++    /// the terminal that the user looks at, and not while an agent covers the prompt.
++    fn should_run_shell_commands(&self, ctx: &AppContext) -> bool {
++        let Some(terminal_view_id) = self.terminal_view_id else {
++            return true;
++        };
++        let surfaces = self.active_surfaces(ctx);
++        let is_covered_by_agent = !surfaces.agent_footer
++            && !surfaces.cli_agent_footer
++            && CLIAgentSessionsModel::as_ref(ctx)
++                .session(terminal_view_id)
++                .is_some();
++        !is_covered_by_agent && ActiveSession::as_ref(ctx).is_active_terminal(terminal_view_id)
++    }
++
++    /// Updates the chips that have been left out, without clearing their old values first and
++    /// without touching their timers.
++    fn run_skipped_shell_commands(&mut self, ctx: &mut ModelContext<Self>) {
++        self.has_skipped_shell_commands = false;
++        for chip_kind in self.chips_to_run(ctx) {
++            let Some(chip) = chip_kind.to_chip() else {
++                continue;
++            };
++            if matches!(chip.generator(), PromptGenerator::ShellCommand(_))
++                && !self.is_updated_externally(&chip_kind)
++            {
++                self.fetch_chip_value_once(
++                    &chip_kind,
++                    chip.generator(),
++                    chip.on_click_generator().cloned(),
++                    true,
++                    ctx,
++                );
++            }
++        }
++    }
++
+     /// Perform a single update of the given chip.
+     ///
+     /// If the chip's generator runs asynchronously, this will update its generator future handle.
+@@ -690,6 +739,13 @@ impl CurrentPrompt {
+             return;
+         };
+ 
++        if matches!(generator, PromptGenerator::ShellCommand(_))
++            && !self.should_run_shell_commands(ctx)
++        {
++            self.has_skipped_shell_commands = true;
++            return;
++        }
++
+         let required_executables = chip.runtime_policy().required_executables();
+         let include_external_command_count = chip
+             .runtime_policy()
+@@ -892,6 +948,10 @@ impl CurrentPrompt {
+         let PromptGenerator::ShellCommand(on_click_cmd) = on_click_generator else {
+             return;
+         };
++        if !self.should_run_shell_commands(ctx) {
++            self.has_skipped_shell_commands = true;
++            return;
++        }
+ 
+         if !self
+             .states
+diff --git a/app/src/context_chips/current_prompt_tests.rs b/app/src/context_chips/current_prompt_tests.rs
+index 3625c30..3fa72a3 100644
+--- a/app/src/context_chips/current_prompt_tests.rs
++++ b/app/src/context_chips/current_prompt_tests.rs
+@@ -52,6 +52,7 @@ use crate::terminal::view::PromptPosition;
+ use crate::terminal::{CLIAgent, History};
+ #[cfg(feature = "local_fs")]
+ use crate::util::git::PrInfo;
++use crate::workspace::ActiveSession;
+ 
+ #[cfg(feature = "local_fs")]
+ fn git_status_metadata(branch: &str) -> GitStatusMetadata {
+@@ -631,8 +632,12 @@ fn test_cli_agent_footer_chips_require_a_visible_supported_footer() {
+         let sessions = app.add_model(|_| Sessions::new_for_test());
+         let current_prompt = app.add_model(move |ctx| CurrentPrompt::new(sessions, ctx));
+         let terminal_view_id = current_prompt.id();
+-        current_prompt.update(&mut app, |current_prompt, _| {
++        app.add_singleton_model(|_| ActiveSession::default());
++        current_prompt.update(&mut app, |current_prompt, ctx| {
++            assert!(current_prompt.should_run_shell_commands(ctx));
+             current_prompt.terminal_view_id = Some(terminal_view_id);
++            // The terminal is not the one that the user looks at.
++            assert!(!current_prompt.should_run_shell_commands(ctx));
+         });
+ 
+         let cli_footer_chips =
+diff --git a/app/src/workspace/active_session.rs b/app/src/workspace/active_session.rs
+index 4b39d02..3ca77bd 100644
+--- a/app/src/workspace/active_session.rs
++++ b/app/src/workspace/active_session.rs
+@@ -49,6 +49,13 @@ impl ActiveSession {
+         self.window_sessions.get(&window_id)?.terminal_view_id
+     }
+ 
++    /// Whether this is the active session's terminal in any of the windows.
++    pub fn is_active_terminal(&self, terminal_view_id: EntityId) -> bool {
++        self.window_sessions
++            .values()
++            .any(|session| session.terminal_view_id == Some(terminal_view_id))
++    }
++
+     /// The current working directory of the active session, if it's local.
+     pub fn path_if_local(&self, window_id: WindowId) -> Option<&Path> {
+         self.window_sessions
