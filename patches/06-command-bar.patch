@@ -1,5 +1,5 @@
 diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
-index 2118660..d7d601b 100644
+index 2118660..1bbf066 100644
 --- a/app/src/terminal/view.rs
 +++ b/app/src/terminal/view.rs
 @@ -5,6 +5,7 @@ mod block_banner;
@@ -53,7 +53,21 @@ index 2118660..d7d601b 100644
              agent_view_controller,
              agent_view_back_button,
              orchestration_pill_bar,
-@@ -29115,6 +29131,9 @@ impl View for TerminalView {
+@@ -14118,6 +14134,13 @@ impl TerminalView {
+             return;
+         }
+ 
++        if notification.event == CLIAgentEventType::SessionStart {
++            // The model only learns about the first start, not about those after `/clear`.
++            self.command_bar.update(ctx, |command_bar, ctx| {
++                command_bar.handle_session_start(notification.session_id.as_deref(), ctx);
++            });
++        }
++
+         if !self.register_cli_agent_listener_from_event(&notification, ctx) {
+             return;
+         }
+@@ -29115,6 +29138,9 @@ impl View for TerminalView {
                          column.add_child(ChildView::new(&self.use_agent_footer).finish());
                      }
  
@@ -275,10 +289,10 @@ index 0000000..3fc1c00
 +}
 diff --git a/app/src/terminal/view/command_bar/mod.rs b/app/src/terminal/view/command_bar/mod.rs
 new file mode 100644
-index 0000000..9bee1fb
+index 0000000..8c83a45
 --- /dev/null
 +++ b/app/src/terminal/view/command_bar/mod.rs
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,881 @@
 +//! A bar below a CLI agent with the prompts that the user has saved for it. A click types the
 +//! prompt into the agent's input; sending it is always left to the user.
 +
@@ -316,10 +330,13 @@ index 0000000..9bee1fb
 +use super::TerminalView;
 +use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuItemFields};
 +use crate::pane_group::PaneConfiguration;
-+use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
++use crate::terminal::cli_agent_sessions::{
++    CLIAgentSession, CLIAgentSessionStatus, CLIAgentSessionsModel, CLIAgentSessionsModelEvent,
++};
 +use crate::terminal::model_events::{ModelEvent, ModelEventDispatcher};
 +use crate::terminal::{CLIAgent, TerminalModel};
 +use crate::ui_components::icon_with_status::{circle_size, render_agent_logo};
++use crate::ui_components::sidebar_style;
 +use crate::workspace::WorkspaceRegistry;
 +
 +/// The page that writes the saved prompts. The agent's name is added behind it.
@@ -362,7 +379,7 @@ index 0000000..9bee1fb
 +
 +pub(super) enum CommandBarEvent {
 +    TypePrompt(String),
-+    MenuClosed,
++    FocusTerminal,
 +}
 +
 +#[derive(Clone, PartialEq)]
@@ -392,6 +409,12 @@ index 0000000..9bee1fb
 +    /// The step that comes next in the agent's current session.
 +    next_step: usize,
 +    session_id: Option<String>,
++    /// Whether the agent waits for an answer to a question of its own. Digits and letters choose
++    /// an option there, so a prompt must not be typed.
++    is_waiting: bool,
++    /// Whether the user has been told so and the next click types anyway. Agents do not report
++    /// that a question was dismissed, so `is_waiting` can be out of date.
++    is_warned: bool,
 +    menu: ViewHandle<Menu<CommandBarAction>>,
 +    open_menu: Option<BarMenu>,
 +    mouse_states: MouseStates,
@@ -448,6 +471,8 @@ index 0000000..9bee1fb
 +            content: None,
 +            next_step: 0,
 +            session_id: None,
++            is_waiting: false,
++            is_warned: false,
 +            menu,
 +            open_menu: None,
 +            mouse_states: MouseStates::default(),
@@ -459,12 +484,16 @@ index 0000000..9bee1fb
 +        event: &CLIAgentSessionsModelEvent,
 +        ctx: &mut ViewContext<Self>,
 +    ) {
-+        let next_step = self.next_step;
++        let before = (self.next_step, self.is_waiting, self.is_warned);
++        let session = CLIAgentSessionsModel::as_ref(ctx).session(self.terminal_view_id);
++        let session_id = session.and_then(|session| session.session_context.session_id.clone());
++        self.is_waiting = session.is_some_and(is_waiting_for_answer);
 +        match event {
 +            CLIAgentSessionsModelEvent::Started { .. }
 +            | CLIAgentSessionsModelEvent::Ended { .. } => {
 +                self.next_step = 0;
-+                self.session_id = None;
++                self.session_id = session_id;
++                self.is_warned = false;
 +            }
 +            CLIAgentSessionsModelEvent::StatusChanged {
 +                is_prompt_submit: true,
@@ -480,18 +509,28 @@ index 0000000..9bee1fb
 +                }
 +            }
 +            CLIAgentSessionsModelEvent::SessionUpdated { .. } => {
-+                let session_id = CLIAgentSessionsModel::as_ref(ctx)
-+                    .session(self.terminal_view_id)
-+                    .and_then(|session| session.session_context.session_id.clone());
 +                self.follow_session(session_id.as_deref());
 +            }
 +            CLIAgentSessionsModelEvent::StatusChanged { .. }
 +            | CLIAgentSessionsModelEvent::InputSessionChanged { .. } => {}
 +        }
-+        if self.next_step != next_step {
++        if let CLIAgentSessionsModelEvent::StatusChanged { .. } = event {
++            // It can be the next question.
++            self.is_warned = false;
++        }
++        if (self.next_step, self.is_waiting, self.is_warned) != before {
 +            ctx.notify();
 +        }
 +        self.refresh(ctx);
++    }
++
++    pub(super) fn handle_session_start(
++        &mut self,
++        session_id: Option<&str>,
++        ctx: &mut ViewContext<Self>,
++    ) {
++        self.follow_session(session_id);
++        ctx.notify();
 +    }
 +
 +    /// Starts from the first step when the agent starts a new session, for example after `/clear`.
@@ -584,7 +623,7 @@ index 0000000..9bee1fb
 +
 +    fn close_menu(&mut self, ctx: &mut ViewContext<Self>) {
 +        if self.open_menu.take().is_some() {
-+            ctx.emit(CommandBarEvent::MenuClosed);
++            ctx.emit(CommandBarEvent::FocusTerminal);
 +            ctx.notify();
 +        }
 +    }
@@ -778,11 +817,7 @@ index 0000000..9bee1fb
 +        let prompts = &content.prompts;
 +        let text = |prompt: Option<&SavedPrompt>| prompt.map(|prompt| prompt.text.clone());
 +        let prompt = match action {
-+            CommandBarAction::TypeStep(index) => {
-+                let prompt = text(prompts.steps.get(*index));
-+                self.next_step = index + 1;
-+                prompt
-+            }
++            CommandBarAction::TypeStep(index) => text(prompts.steps.get(*index)),
 +            CommandBarAction::TypeCommon(index) => text(prompts.common.get(*index)),
 +            CommandBarAction::TypeMessage => Some("imaš poruku".to_owned()),
 +            CommandBarAction::TypeMessageFrom(index) => prompts
@@ -806,10 +841,19 @@ index 0000000..9bee1fb
 +            }
 +        };
 +        self.open_menu = None;
++        ctx.notify();
++        if self.is_waiting && !self.is_warned {
++            self.is_warned = true;
++            ctx.emit(CommandBarEvent::FocusTerminal);
++            return;
++        }
++        self.is_warned = false;
++        if let CommandBarAction::TypeStep(index) = action {
++            self.next_step = index + 1;
++        }
 +        if let Some(prompt) = prompt {
 +            ctx.emit(CommandBarEvent::TypePrompt(prompt));
 +        }
-+        ctx.notify();
 +    }
 +}
 +
@@ -822,7 +866,12 @@ index 0000000..9bee1fb
 +        let Some(content) = &self.content else {
 +            return Empty::new().finish();
 +        };
-+        let styles = ButtonStyles::new(content.prompts.color, Appearance::as_ref(app));
++        let appearance = Appearance::as_ref(app);
++        let mut styles = ButtonStyles::new(content.prompts.color, appearance);
++        if self.is_waiting && !self.is_warned {
++            styles.normal = styles.done;
++            styles.next = styles.done;
++        }
 +
 +        // The circle is at the top of the logo's box; the margin puts it in the middle.
 +        let logo = Container::new(render_agent_logo(content.agent, LOGO_SIZE, 100))
@@ -833,9 +882,22 @@ index 0000000..9bee1fb
 +            .with_main_axis_size(MainAxisSize::Max)
 +            .with_cross_axis_alignment(CrossAxisAlignment::Center)
 +            .with_spacing(BUTTON_GAP)
-+            .with_child(logo)
-+            .with_child(Expanded::new(1., self.render_steps(content, &styles, app)).finish())
-+            .with_child(self.render_message_button(content, &styles, app));
++            .with_child(logo);
++        if self.is_waiting {
++            let notice = if self.is_warned {
++                "klikni još jednom ako pitanja više nema"
++            } else {
++                "čeka tvoj odgovor"
++            };
++            row.add_child(
++                Text::new_inline(notice, appearance.ui_font_family(), FONT_SIZE)
++                    .with_color(sidebar_style::current().blocked_background)
++                    .with_selectable(false)
++                    .finish(),
++            );
++        }
++        row.add_child(Expanded::new(1., self.render_steps(content, &styles, app)).finish());
++        row.add_child(self.render_message_button(content, &styles, app));
 +        for (index, (prompt, mouse_state)) in content
 +            .prompts
 +            .common
@@ -880,6 +942,10 @@ index 0000000..9bee1fb
 +        }
 +        bar.finish()
 +    }
++}
++
++fn is_waiting_for_answer(session: &CLIAgentSession) -> bool {
++    matches!(session.status, CLIAgentSessionStatus::Blocked { .. })
 +}
 +
 +/// The side of the bar on which something is, and to which its popup is aligned.
