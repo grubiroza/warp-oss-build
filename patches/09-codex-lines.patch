@@ -1,0 +1,129 @@
+diff --git a/app/src/terminal/model/terminal_model.rs b/app/src/terminal/model/terminal_model.rs
+index a1acb21..30bf797 100644
+--- a/app/src/terminal/model/terminal_model.rs
++++ b/app/src/terminal/model/terminal_model.rs
+@@ -86,6 +86,7 @@ use crate::terminal::ssh::util::{InteractiveSshCommand, SshLoginState};
+ use crate::terminal::{
+     BlockPadding, ShellHost, ShellLaunchState, SizeUpdate, SizeUpdateReason, color, ssh,
+ };
++use crate::ui_components::sidebar_style;
+ 
+ /// Max size of the window title stack.
+ const TITLE_STACK_MAX_DEPTH: usize = 4096;
+@@ -2661,6 +2662,22 @@ pub enum HandlerEvent {
+     },
+ }
+ 
++/// Whether `command` starts Codex, directly or through a script in a `codex` folder.
++fn starts_codex(command: &str) -> bool {
++    let program = command.trim_start_matches(['&', ' ']);
++    let program = match program.strip_prefix('"') {
++        Some(quoted) => quoted.split('"').next(),
++        None => program.split_whitespace().next(),
++    };
++    program.is_some_and(|program| {
++        program.split(['\\', '/']).any(|part| {
++            ["codex", "codex.exe", "codex.cmd"]
++                .iter()
++                .any(|name| part.eq_ignore_ascii_case(name))
++        })
++    })
++}
++
+ impl ansi::Handler for TerminalModel {
+     fn is_registered_session(&self, session_id: SessionId) -> bool {
+         self.registered_session_ids.contains(&session_id)
+@@ -2960,6 +2977,15 @@ impl ansi::Handler for TerminalModel {
+         index: usize,
+         terminator: &str,
+     ) {
++        // Codex draws thin lines around its prompt only while it does not know the colors of the
++        // terminal; otherwise it fills a box behind the prompt.
++        let is_text_or_background = matches!(code, 10 | 11);
++        if is_text_or_background
++            && !sidebar_style::current().codex_color_replies
++            && starts_codex(&self.block_list.active_block().command_to_string())
++        {
++            return;
++        }
+         let color = self.override_colors[index].unwrap_or(self.colors[index]);
+         let response = format!(
+             "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
+diff --git a/app/src/terminal/model/terminal_model_tests.rs b/app/src/terminal/model/terminal_model_tests.rs
+index 04583fb..70a3874 100644
+--- a/app/src/terminal/model/terminal_model_tests.rs
++++ b/app/src/terminal/model/terminal_model_tests.rs
+@@ -2408,3 +2408,33 @@ fn cloud_mode_setup_phase_ended_does_not_emit_when_not_sharing() {
+     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+     assert!(events.is_empty());
+ }
++
++#[test]
++fn codex_commands_are_recognized() {
++    for command in [
++        "codex",
++        "codex --yolo",
++        r"C:\Users\me\Desktop\codex\meta\start.bat",
++        r#"& "C:\Program Files\Codex\codex.exe" -c"#,
++    ] {
++        assert!(starts_codex(command), "{command}");
++    }
++    for command in ["claude --name codex", "cd codex", "echo codex", "codexa", ""] {
++        assert!(!starts_codex(command), "{command}");
++    }
++}
++
++#[test]
++fn codex_is_not_told_the_terminal_colors() {
++    let reply = |command: &str, code: u8, index: usize| {
++        let mut model = TerminalModel::mock(None, None);
++        model.simulate_long_running_block(command, "");
++        let mut reply = Vec::new();
++        model.dynamic_color_sequence(&mut reply, code, index, "\x07");
++        String::from_utf8(reply).unwrap()
++    };
++    assert!(reply("codex --yolo", 10, 256).is_empty());
++    assert!(reply("codex --yolo", 11, 257).is_empty());
++    assert!(reply("codex --yolo", 12, 258).starts_with("\x1b]12;rgb:"));
++    assert!(reply("claude", 11, 257).starts_with("\x1b]11;rgb:"));
++}
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index 2b89be0..7a23798 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -142,6 +142,9 @@ pub(crate) struct SidebarStyle {
+     /// While an agent works and the user does not type, its output is shown in steps of this
+     /// length.
+     pub agent_output_ms: u64,
++    /// Whether Codex is told the colors of the terminal. Without them it draws lines instead of a box
++    /// around its prompt. Read when Codex starts.
++    pub codex_color_replies: bool,
+ }
+ 
+ impl SidebarStyle {
+@@ -220,6 +223,7 @@ impl Default for SidebarStyle {
+             max_fps: 100.,
+             max_fps_unfocused: 30.,
+             agent_output_ms: 66,
++            codex_color_replies: false,
+         }
+     }
+ }
+@@ -288,6 +292,7 @@ struct StyleFile {
+     max_fps: Option<f32>,
+     max_fps_unfocused: Option<f32>,
+     agent_output_ms: Option<u64>,
++    codex_color_replies: Option<bool>,
+ }
+ 
+ impl StyleFile {
+@@ -366,6 +371,9 @@ impl StyleFile {
+                 .agent_output_ms
+                 .unwrap_or(default.agent_output_ms)
+                 .min(1_000),
++            codex_color_replies: self
++                .codex_color_replies
++                .unwrap_or(default.codex_color_replies),
+         }
+     }
+ }
