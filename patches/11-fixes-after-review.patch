@@ -1,0 +1,227 @@
+diff --git a/app/src/context_chips/current_prompt.rs b/app/src/context_chips/current_prompt.rs
+index fd57038..8614fa2 100644
+--- a/app/src/context_chips/current_prompt.rs
++++ b/app/src/context_chips/current_prompt.rs
+@@ -166,6 +166,8 @@ pub struct CurrentPrompt {
+     /// Whether shell commands were left out because nobody sees their results. See
+     /// `should_run_shell_commands`.
+     has_skipped_shell_commands: bool,
++    /// Whether a list of git branches was left out. Nothing else brings it up to date.
++    has_skipped_branch_list: bool,
+ 
+     /// When set, branch, branch status, and diff stats are populated from
+     /// `GitRepoStatusModel` filesystem events.
+@@ -274,6 +276,7 @@ impl CurrentPrompt {
+             agent_view_controller: None,
+             terminal_view_id: None,
+             has_skipped_shell_commands: false,
++            has_skipped_branch_list: false,
+             same_line_prompt_enabled: prompt.as_ref(ctx).same_line_prompt_enabled(),
+             separator: prompt.as_ref(ctx).separator(),
+             git_repo_status: None,
+@@ -705,13 +708,16 @@ impl CurrentPrompt {
+     /// without touching their timers.
+     fn run_skipped_shell_commands(&mut self, ctx: &mut ModelContext<Self>) {
+         self.has_skipped_shell_commands = false;
++        let has_skipped_branch_list = std::mem::take(&mut self.has_skipped_branch_list);
+         for chip_kind in self.chips_to_run(ctx) {
+             let Some(chip) = chip_kind.to_chip() else {
+                 continue;
+             };
+-            if matches!(chip.generator(), PromptGenerator::ShellCommand(_))
+-                && !self.is_updated_externally(&chip_kind)
+-            {
++            if self.is_updated_externally(&chip_kind) {
++                if has_skipped_branch_list {
++                    self.refresh_git_branch_dropdown(chip_kind, ctx);
++                }
++            } else if matches!(chip.generator(), PromptGenerator::ShellCommand(_)) {
+                 self.fetch_chip_value_once(
+                     &chip_kind,
+                     chip.generator(),
+@@ -950,6 +956,7 @@ impl CurrentPrompt {
+         };
+         if !self.should_run_shell_commands(ctx) {
+             self.has_skipped_shell_commands = true;
++            self.has_skipped_branch_list = true;
+             return;
+         }
+ 
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index 4f8c93b..0b97c58 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -2924,7 +2924,7 @@ pub struct TerminalView {
+     last_alt_mouse_move: Option<Point>,
+     last_user_input: Option<Instant>,
+     last_output_redraw: Option<Instant>,
+-    is_output_redraw_delayed: bool,
++    delayed_output_redraw: Option<SpawnedFutureHandle>,
+ 
+     agent_view_controller: ModelHandle<AgentViewController>,
+     agent_view_back_button: ViewHandle<ActionButton>,
+@@ -4548,7 +4548,7 @@ impl TerminalView {
+             last_alt_mouse_move: None,
+             last_user_input: None,
+             last_output_redraw: None,
+-            is_output_redraw_delayed: false,
++            delayed_output_redraw: None,
+             agent_view_controller,
+             agent_view_back_button,
+             orchestration_pill_bar,
+@@ -10278,19 +10278,23 @@ impl TerminalView {
+     /// This function is invoked every time there is some form of view event
+     /// such as a state change or terminal wakeup to update the view context.
+     fn handle_terminal_wakeup(&mut self, _: (), ctx: &mut ViewContext<Self>) {
+-        if self.is_output_redraw_delayed {
+-            return;
+-        }
+         let wait = self.agent_output_delay(ctx);
+         if wait.is_zero() {
++            // The user has started to type since the redraw was delayed.
++            if let Some(delayed_redraw) = self.delayed_output_redraw.take() {
++                delayed_redraw.abort();
++            }
+             self.redraw_after_output(ctx);
+             return;
+         }
+-        self.is_output_redraw_delayed = true;
+-        ctx.spawn(Timer::after(wait), |me, _, ctx| {
+-            me.is_output_redraw_delayed = false;
++        if self.delayed_output_redraw.is_some() {
++            return;
++        }
++        let delayed_redraw = ctx.spawn(Timer::after(wait), |me, _, ctx| {
++            me.delayed_output_redraw = None;
+             me.redraw_after_output(ctx);
+         });
++        self.delayed_output_redraw = Some(delayed_redraw);
+     }
+ 
+     /// Agents redraw their screen many times a second while they work. These changes are shown in
+@@ -10348,9 +10352,14 @@ impl TerminalView {
+             model.block_list_mut().update_active_block_height();
+         }
+         self.maybe_emit_terminal_view_state_changed_for_long_running_block(ctx);
+-        self.use_agent_footer.update(ctx, |footer, ctx| {
+-            footer.notify_and_notify_children(ctx);
+-        });
++        // Building a footer that is turned off is wasted work with every output of an agent.
++        let is_footer_hidden = self.has_active_cli_agent_session(ctx)
++            && !self.should_render_use_agent_footer(&self.model.lock(), ctx);
++        if !is_footer_hidden {
++            self.use_agent_footer.update(ctx, |footer, ctx| {
++                footer.notify_and_notify_children(ctx);
++            });
++        }
+ 
+         // Need to re-render both the alt screen and the blocklist on keypresses.
+         ctx.notify();
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index 7a23798..c03b40d 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -9,6 +9,8 @@ use instant::Instant;
+ use parking_lot::Mutex;
+ use pathfinder_color::ColorU;
+ use serde::Deserialize;
++use serde::de::DeserializeOwned;
++use serde_json::{Map, Value};
+ 
+ use crate::terminal::CLIAgent;
+ 
+@@ -378,6 +380,29 @@ impl StyleFile {
+     }
+ }
+ 
++/// Leaves out the values that cannot be used, so that one typo does not reset the whole look.
++fn parse_style_file(contents: &str) -> serde_json::Result<StyleFile> {
++    let mut file: Map<String, Value> = serde_json::from_str(contents)?;
++    file.retain(|name, value| {
++        if let Value::Object(house) = value {
++            house.retain(|name, value| is_usable::<HouseFile>(name, value));
++        }
++        is_usable::<StyleFile>(name, value)
++    });
++    serde_json::from_value(Value::Object(file))
++}
++
++fn is_usable<T: DeserializeOwned>(name: &str, value: &Value) -> bool {
++    let entry = Map::from_iter([(name.to_owned(), value.clone())]);
++    match serde_json::from_value::<T>(Value::Object(entry)) {
++        Ok(_) => true,
++        Err(err) => {
++            log::warn!("Ignoring `{name}` in {FILE_NAME}: {err}");
++            false
++        }
++    }
++}
++
+ fn color(value: Option<String>, fallback: ColorU) -> ColorU {
+     value.as_deref().and_then(parse_color).unwrap_or(fallback)
+ }
+@@ -406,7 +431,7 @@ fn read_style() -> SidebarStyle {
+     let Ok(contents) = std::fs::read_to_string(file_path()) else {
+         return SidebarStyle::default();
+     };
+-    match serde_json::from_str::<StyleFile>(&contents) {
++    match parse_style_file(&contents) {
+         Ok(file) => file.into_style(),
+         Err(err) => {
+             log::warn!("Ignoring invalid {FILE_NAME}: {err}");
+@@ -437,3 +462,7 @@ pub(crate) fn current() -> SidebarStyle {
+     });
+     style
+ }
++
++#[cfg(test)]
++#[path = "sidebar_style_tests.rs"]
++mod tests;
+diff --git a/app/src/ui_components/sidebar_style_tests.rs b/app/src/ui_components/sidebar_style_tests.rs
+new file mode 100644
+index 0000000..0004442
+--- /dev/null
++++ b/app/src/ui_components/sidebar_style_tests.rs
+@@ -0,0 +1,42 @@
++use super::*;
++
++fn style(contents: &str) -> SidebarStyle {
++    parse_style_file(contents).unwrap().into_style()
++}
++
++#[test]
++fn values_from_the_file_replace_the_defaults() {
++    let style = style(r##"{"max_fps": 60, "claude": {"folder_color": "#010203"}, "unknown": 1}"##);
++    assert_eq!(style.max_fps, 60.);
++    assert_eq!(style.claude.folder_color, rgb(0x010203));
++    assert_eq!(
++        style.claude.selected_border,
++        SidebarStyle::default().claude.selected_border
++    );
++}
++
++#[test]
++fn an_unusable_value_does_not_reset_the_others() {
++    let default = SidebarStyle::default();
++    for wrong in [
++        r#""agent_output_ms": -1"#,
++        r#""agent_output_ms": 66.5"#,
++        r#""max_fps": "60""#,
++        r#""ring_track_opacity": 300"#,
++        r#""grok": 5"#,
++        r#""grok": {"idle_logo_opacity": "x"}"#,
++    ] {
++        let style = style(&format!(
++            r##"{{"dot_size": 6, "claude": {{"folder_color": "#010203"}}, {wrong}}}"##
++        ));
++        assert_eq!(style.dot_size, 6., "{wrong}");
++        assert_eq!(style.claude.folder_color, rgb(0x010203), "{wrong}");
++        assert_eq!(style.agent_output_ms, default.agent_output_ms, "{wrong}");
++        assert_eq!(style.grok, default.grok, "{wrong}");
++    }
++}
++
++#[test]
++fn a_file_that_is_not_json_is_rejected() {
++    assert!(parse_style_file(r#"{"max_fps": 60"#).is_err());
++}

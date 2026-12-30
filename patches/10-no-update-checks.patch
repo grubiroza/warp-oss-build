@@ -1,0 +1,15 @@
+diff --git a/app/src/autoupdate/mod.rs b/app/src/autoupdate/mod.rs
+index e52ed6e..9e1b537 100644
+--- a/app/src/autoupdate/mod.rs
++++ b/app/src/autoupdate/mod.rs
+@@ -142,6 +142,10 @@ impl AutoupdateState {
+         if FeatureFlag::Autoupdate.is_enabled() && AppExecutionMode::as_ref(ctx).can_autoupdate() {
+             log::info!("Starting autoupdate polling loop");
+             self.polling_started = true;
++            // There are no releases of open-source builds, so every check ends with an error.
++            if ChannelState::channel() == Channel::Oss {
++                return;
++            }
+             // Initiate the polling loop.
+             self.poll_for_update(ctx);
+             // Queue a possible update check when the app gets activated, i.e. focused.

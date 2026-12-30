@@ -1,0 +1,165 @@
+diff --git a/app/src/terminal/view/command_bar/mod.rs b/app/src/terminal/view/command_bar/mod.rs
+index aab7f56..dce34f6 100644
+--- a/app/src/terminal/view/command_bar/mod.rs
++++ b/app/src/terminal/view/command_bar/mod.rs
+@@ -9,6 +9,7 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use fitting_row::FittingRow;
++use instant::Instant;
+ use parking_lot::FairMutex;
+ use pathfinder_color::ColorU;
+ use pathfinder_geometry::vector::vec2f;
+@@ -57,6 +58,8 @@ const FONT_SIZE: f32 = 14.5;
+ const ICON_SIZE: f32 = 14.;
+ const LOGO_SIZE: f32 = 24.;
+ const TOOLTIP_MAX_WIDTH: f32 = 480.;
++/// The second click of a double click comes sooner than this.
++const DOUBLE_CLICK_PERIOD: Duration = Duration::from_millis(700);
+ const TOOLTIP_DELAY: Duration = Duration::from_millis(400);
+ const POPUP_OFFSET: f32 = -6.;
+ const MENU_WIDTH: f32 = 280.;
+@@ -120,6 +123,7 @@ pub(super) struct CommandBar {
+     /// Whether the user has been told so and the next click types anyway. Agents do not report
+     /// that a question was dismissed, so `is_waiting` can be out of date.
+     is_warned: bool,
++    warned_at: Option<Instant>,
+     menu: ViewHandle<Menu<CommandBarAction>>,
+     open_menu: Option<BarMenu>,
+     mouse_states: MouseStates,
+@@ -178,6 +182,7 @@ impl CommandBar {
+             session_id: None,
+             is_waiting: false,
+             is_warned: false,
++            warned_at: None,
+             menu,
+             open_menu: None,
+             mouse_states: MouseStates::default(),
+@@ -545,9 +550,17 @@ impl TypedActionView for CommandBar {
+         ctx.notify();
+         if self.is_waiting && !self.is_warned {
+             self.is_warned = true;
++            self.warned_at = Some(Instant::now());
+             ctx.emit(CommandBarEvent::FocusTerminal);
+             return;
+         }
++        // The warning has to be seen before a click can mean that the user types anyway.
++        let is_double_click = self
++            .warned_at
++            .is_some_and(|warned_at| warned_at.elapsed() < DOUBLE_CLICK_PERIOD);
++        if self.is_waiting && is_double_click {
++            return;
++        }
+         self.is_warned = false;
+         if let CommandBarAction::TypeStep(index) = action {
+             self.next_step = index + 1;
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index c03b40d..0285543 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -24,6 +24,7 @@ pub(crate) enum House {
+     Claude,
+     Gemini,
+     Grok,
++    Codex,
+     #[default]
+     Other,
+ }
+@@ -34,6 +35,7 @@ impl House {
+             CLIAgent::Claude => Self::Claude,
+             CLIAgent::Gemini | CLIAgent::Antigravity => Self::Gemini,
+             CLIAgent::Grok => Self::Grok,
++            CLIAgent::Codex => Self::Codex,
+             _ => Self::Other,
+         }
+     }
+@@ -49,6 +51,8 @@ impl House {
+             Self::Gemini
+         } else if name.starts_with("grok") {
+             Self::Grok
++        } else if name.starts_with("codex") {
++            Self::Codex
+         } else {
+             Self::Other
+         }
+@@ -61,6 +65,7 @@ impl House {
+             Self::Gemini if current().antigravity_as_gemini => Some(CLIAgent::Gemini),
+             Self::Gemini => Some(CLIAgent::Antigravity),
+             Self::Grok => Some(CLIAgent::Grok),
++            Self::Codex => Some(CLIAgent::Codex),
+             Self::Other => None,
+         }
+     }
+@@ -105,6 +110,7 @@ pub(crate) struct SidebarStyle {
+     pub claude: HouseStyle,
+     pub gemini: HouseStyle,
+     pub grok: HouseStyle,
++    pub codex: HouseStyle,
+     pub other: HouseStyle,
+     /// Whether Antigravity is shown with the Gemini logo.
+     pub antigravity_as_gemini: bool,
+@@ -155,6 +161,7 @@ impl SidebarStyle {
+             House::Claude => self.claude,
+             House::Gemini => self.gemini,
+             House::Grok => self.grok,
++            House::Codex => self.codex,
+             House::Other => self.other,
+         }
+     }
+@@ -193,6 +200,15 @@ impl Default for SidebarStyle {
+                 idle_logo_opacity: 65,
+                 folder_color: rgb(0x8f979d),
+             },
++            codex: HouseStyle {
++                selected_background: rgb(0x115e4b),
++                selected_border: rgb(0x1b7f66),
++                selected_group_background: rgb(0x283f3a),
++                selected_group_border: rgb(0x27594d),
++                // Its circle is black, as with Grok.
++                idle_logo_opacity: 65,
++                folder_color: rgb(0x10a37f),
++            },
+             other: HouseStyle {
+                 selected_background: rgb(0x3a3e41),
+                 selected_border: rgb(0x50555a),
+@@ -268,6 +284,7 @@ struct StyleFile {
+     claude: HouseFile,
+     gemini: HouseFile,
+     grok: HouseFile,
++    codex: HouseFile,
+     other: HouseFile,
+     antigravity_as_gemini: Option<bool>,
+     idle_title_opacity: Option<u8>,
+@@ -309,6 +326,7 @@ impl StyleFile {
+             claude: self.claude.into_style(default.claude),
+             gemini: self.gemini.into_style(default.gemini),
+             grok: self.grok.into_style(default.grok),
++            codex: self.codex.into_style(default.codex),
+             other: self.other.into_style(default.other),
+             antigravity_as_gemini: self
+                 .antigravity_as_gemini
+diff --git a/app/src/ui_components/sidebar_style_tests.rs b/app/src/ui_components/sidebar_style_tests.rs
+index 0004442..2937f97 100644
+--- a/app/src/ui_components/sidebar_style_tests.rs
++++ b/app/src/ui_components/sidebar_style_tests.rs
+@@ -36,6 +36,20 @@ fn an_unusable_value_does_not_reset_the_others() {
+     }
+ }
+ 
++#[test]
++fn groups_and_agents_have_the_house_of_their_maker() {
++    for (name, house) in [
++        ("CODEX", House::Codex),
++        ("Claude web", House::Claude),
++        ("• grok", House::Grok),
++        ("work", House::Other),
++    ] {
++        assert_eq!(House::of_group_name(name), house, "{name}");
++    }
++    assert_eq!(House::of_agent(CLIAgent::Codex), House::Codex);
++    assert_eq!(House::Codex.logo(), Some(CLIAgent::Codex));
++}
++
+ #[test]
+ fn a_file_that_is_not_json_is_rejected() {
+     assert!(parse_style_file(r#"{"max_fps": 60"#).is_err());
