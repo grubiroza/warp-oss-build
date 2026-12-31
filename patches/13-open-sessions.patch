@@ -1,0 +1,284 @@
+diff --git a/app/assets/bundled/svg/folder-sheet.svg b/app/assets/bundled/svg/folder-sheet.svg
+new file mode 100644
+index 0000000..3cbd72e
+--- /dev/null
++++ b/app/assets/bundled/svg/folder-sheet.svg
+@@ -0,0 +1,3 @@
++<svg width="24" height="24" viewBox="1.2 1.2 21.6 21.6" fill="none" xmlns="http://www.w3.org/2000/svg">
++<path d="M12.6 7.4V3.6a1.1 1.1 0 0 1 1.1-1.1h5.2a1.1 1.1 0 0 1 1.1 1.1v3.8z" fill="#FF0000"/>
++</svg>
+diff --git a/app/src/ui_components/icon_with_status.rs b/app/src/ui_components/icon_with_status.rs
+index 0cfdd96..5430c7b 100644
+--- a/app/src/ui_components/icon_with_status.rs
++++ b/app/src/ui_components/icon_with_status.rs
+@@ -463,10 +463,12 @@ pub(crate) fn render_agent_logo(agent: CLIAgent, total_size: f32, opacity: u8) -
+ }
+ 
+ /// The folder that stands for a tab group, drawn in the group's color where an agent has its brand
+-/// circle, with the same ring and badge.
++/// circle, with the same ring and badge. `sheet` is the color of a sheet that sticks out of the
++/// closed folder.
+ pub(crate) fn render_folder_icon(
+     is_open: bool,
+     color: ColorU,
++    sheet: Option<ColorU>,
+     is_working: bool,
+     badge: Option<&ConversationStatus>,
+     total_size: f32,
+@@ -477,10 +479,21 @@ pub(crate) fn render_folder_icon(
+     } else {
+         "bundled/svg/folder-solid.svg"
+     };
+-    let folder = ConstrainedBox::new(WarpUiIcon::new(path, color).finish())
+-        .with_width(circle_size(total_size))
+-        .with_height(circle_size(total_size))
+-        .finish();
++    let layer = |path: &'static str, color: ColorU| {
++        ConstrainedBox::new(WarpUiIcon::new(path, color).finish())
++            .with_width(circle_size(total_size))
++            .with_height(circle_size(total_size))
++            .finish()
++    };
++    let folder = layer(path, color);
++    let folder = match sheet.filter(|_| !is_open) {
++        // The folder covers the lower part of the sheet.
++        Some(sheet) => Stack::new()
++            .with_child(layer("bundled/svg/folder-sheet.svg", sheet))
++            .with_child(folder)
++            .finish(),
++        None => folder,
++    };
+     let icon = render_with_optional_status_badge(
+         folder,
+         badge,
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index 0285543..960723b 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -90,6 +90,16 @@ pub(crate) enum ScheduledIndicator {
+     Hidden,
+ }
+ 
++/// How the header of a collapsed group shows in how many of its tabs an agent is running.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum OpenSessions {
++    /// A sheet in the folder and "3 tabs · 1 open".
++    Text,
++    /// A sheet in the folder and "1/3 tabs", with a bright first number.
++    Fraction,
++    Hidden,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub(crate) struct HouseStyle {
+     pub selected_background: ColorU,
+@@ -122,6 +132,7 @@ pub(crate) struct SidebarStyle {
+     pub icon_size: f32,
+     pub working_indicator: WorkingIndicator,
+     pub scheduled_indicator: ScheduledIndicator,
++    pub open_sessions: OpenSessions,
+     /// Also the color of the dots.
+     pub ring_color: ColorU,
+     pub ring_thickness: f32,
+@@ -223,6 +234,7 @@ impl Default for SidebarStyle {
+             icon_size: 26.,
+             working_indicator: WorkingIndicator::Dots,
+             scheduled_indicator: ScheduledIndicator::Clock,
++            open_sessions: OpenSessions::Text,
+             ring_color: rgb(0xffc24d),
+             ring_thickness: 2.5,
+             ring_gap: 1.5,
+@@ -294,6 +306,8 @@ struct StyleFile {
+     working_indicator: Option<String>,
+     /// `clock`, `dots` or `hidden`.
+     scheduled_indicator: Option<String>,
++    /// `text`, `fraction` or `hidden`.
++    open_sessions: Option<String>,
+     ring_color: Option<String>,
+     ring_thickness: Option<f32>,
+     ring_gap: Option<f32>,
+@@ -351,6 +365,12 @@ impl StyleFile {
+                 Some("hidden") => ScheduledIndicator::Hidden,
+                 _ => default.scheduled_indicator,
+             },
++            open_sessions: match self.open_sessions.as_deref() {
++                Some("text") => OpenSessions::Text,
++                Some("fraction") => OpenSessions::Fraction,
++                Some("hidden") => OpenSessions::Hidden,
++                _ => default.open_sessions,
++            },
+             ring_color: color(self.ring_color, default.ring_color),
+             ring_thickness: size(self.ring_thickness, default.ring_thickness, 0.5, 6.),
+             ring_gap: size(self.ring_gap, default.ring_gap, 0., 6.),
+diff --git a/app/src/ui_components/sidebar_style_tests.rs b/app/src/ui_components/sidebar_style_tests.rs
+index 2937f97..3c9bf21 100644
+--- a/app/src/ui_components/sidebar_style_tests.rs
++++ b/app/src/ui_components/sidebar_style_tests.rs
+@@ -36,6 +36,21 @@ fn an_unusable_value_does_not_reset_the_others() {
+     }
+ }
+ 
++#[test]
++fn open_sessions_are_shown_as_the_file_says() {
++    for (value, expected) in [
++        (r#""text""#, OpenSessions::Text),
++        (r#""fraction""#, OpenSessions::Fraction),
++        (r#""hidden""#, OpenSessions::Hidden),
++        (r#""1/3""#, OpenSessions::Text),
++        ("3", OpenSessions::Text),
++    ] {
++        let style = style(&format!(r#"{{"open_sessions": {value}}}"#));
++        assert_eq!(style.open_sessions, expected, "{value}");
++    }
++    assert_eq!(style("{}").open_sessions, OpenSessions::Text);
++}
++
+ #[test]
+ fn groups_and_agents_have_the_house_of_their_maker() {
+     for (name, house) in [
+diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
+index 87e05d9..ef30033 100644
+--- a/app/src/workspace/view/vertical_tabs.rs
++++ b/app/src/workspace/view/vertical_tabs.rs
+@@ -74,7 +74,7 @@ use crate::ui_components::icon_with_status::{
+     IconWithStatusVariant, render_agent_logo, render_folder_icon, render_icon_with_status,
+ };
+ use crate::ui_components::sidebar_style::{
+-    self, House, ScheduledIndicator, WorkingIndicator,
++    self, House, OpenSessions, ScheduledIndicator, WorkingIndicator,
+ };
+ use crate::ui_components::working_dots::WorkingDots;
+ use crate::util::bindings::keybinding_name_to_display_string;
+@@ -2841,6 +2841,8 @@ struct GroupAgents {
+     activity: AgentActivity,
+     badge: Option<ConversationStatus>,
+     has_unread_activity: bool,
++    /// How many tabs of the group have a running agent.
++    open_tabs: usize,
+ }
+ 
+ /// Returns `None` when no agent is running in the group.
+@@ -2853,7 +2855,9 @@ fn group_agents(
+     let mut statuses = Vec::new();
+     let mut has_unread_activity = false;
+     let mut activity = AgentActivity::Idle;
++    let mut open_tabs = 0;
+     for (tab_index, _) in members {
++        let mut has_agent = false;
+         let pane_group = workspace.tabs[*tab_index].pane_group.as_ref(app);
+         for pane_id in pane_group.visible_pane_ids() {
+             let TypedPane::Terminal(terminal_pane) = pane_group.resolve_pane_type(pane_id, app)
+@@ -2874,11 +2878,13 @@ fn group_agents(
+                 Some(_) | None => continue,
+             };
+             icon.get_or_insert(kind);
++            has_agent = true;
+             statuses.extend(status);
+             has_unread_activity |=
+                 has_unread_activity_for_terminal_view(terminal_view.id(), app);
+             activity = activity.max(activity_between_answers(terminal_view.id(), app));
+         }
++        open_tabs += usize::from(has_agent);
+     }
+ 
+     let is_working = statuses.contains(&ConversationStatus::InProgress);
+@@ -2909,9 +2915,24 @@ fn group_agents(
+         },
+         badge,
+         has_unread_activity,
++        open_tabs,
+     })
+ }
+ 
++/// The second line of a group header, and how many of its first characters are bright. `open_tabs`
++/// is 0 for an expanded group: there the agents' own rows show which ones are running.
++fn group_subtitle(tabs: usize, open_tabs: usize, style: OpenSessions) -> (String, usize) {
++    let unit = if tabs == 1 { "tab" } else { "tabs" };
++    match style {
++        OpenSessions::Text if open_tabs > 0 => (format!("{tabs} {unit} · {open_tabs} open"), 0),
++        OpenSessions::Fraction if open_tabs > 0 => (
++            format!("{open_tabs}/{tabs} {unit}"),
++            open_tabs.to_string().len(),
++        ),
++        _ => (format!("{tabs} {unit}"), 0),
++    }
++}
++
+ /// Renders the header row for a tab group: folder icon, title + "N tabs", and (on hover) kebab
+ /// + close buttons. Single-clicking outside the per-button regions toggles
+ /// collapse; double-clicking opens the inline rename editor.
+@@ -2954,9 +2975,12 @@ fn render_grouped_tabs_header(
+     } else {
+         house_style.folder_color
+     };
++    let open_tabs = collapsed_agents.map_or(0, |agents| agents.open_tabs);
++    let has_sheet = open_tabs > 0 && style.open_sessions != OpenSessions::Hidden;
+     let tab_group_icon = render_folder_icon(
+         !is_collapsed,
+         folder_color,
++        has_sheet.then(|| main_text_color.into()),
+         collapsed_agents.is_some_and(|agents| agents.is_working),
+         collapsed_agents.and_then(|agents| agents.badge.as_ref()),
+         style.icon_size,
+@@ -2988,14 +3012,15 @@ fn render_grouped_tabs_header(
+         None,
+         theme,
+     );
+-    let subtitle_text = if member_count == 1 {
+-        "1 tab".to_string()
+-    } else {
+-        format!("{member_count} tabs")
+-    };
++    let (subtitle_text, bright_chars) =
++        group_subtitle(member_count, open_tabs, style.open_sessions);
+     let subtitle = Text::new_inline(subtitle_text, font_family, 10.)
+         .with_clip(ClipConfig::ellipsis())
+         .with_color(sub_text_color.into())
++        .with_single_highlight(
++            Highlight::new().with_foreground_color(main_text_color.into()),
++            (0..bright_chars).collect(),
++        )
+         .finish();
+     let text_column: Box<dyn Element> = Flex::column()
+         .with_main_axis_size(MainAxisSize::Min)
+diff --git a/app/src/workspace/view/vertical_tabs_tests.rs b/app/src/workspace/view/vertical_tabs_tests.rs
+index 9152d9f..46ad899 100644
+--- a/app/src/workspace/view/vertical_tabs_tests.rs
++++ b/app/src/workspace/view/vertical_tabs_tests.rs
+@@ -32,6 +32,7 @@ use crate::pane_group::{PaneId, TerminalPaneId};
+ use crate::safe_triangle::SafeTriangle;
+ use crate::tab::{ShortcutModifierKind, reveals_shortcut_hints};
+ use crate::terminal::CLIAgent;
++use crate::ui_components::sidebar_style::OpenSessions;
+ use crate::workspace::tab_group::{TabGroup, TabGroupId};
+ use crate::workspace::tab_settings::VerticalTabsDisplayGranularity;
+ 
+@@ -51,6 +52,28 @@ fn code_summary_kind(title: &str) -> SummaryPaneKind {
+     }
+ }
+ 
++#[test]
++fn open_sessions_are_counted_in_the_subtitle_of_a_group() {
++    use OpenSessions::{Fraction, Hidden, Text};
++
++    use super::group_subtitle;
++
++    for (tabs, open, style, text, bright) in [
++        (3, 1, Text, "3 tabs · 1 open", 0),
++        (1, 1, Text, "1 tab · 1 open", 0),
++        (3, 0, Text, "3 tabs", 0),
++        (3, 1, Fraction, "1/3 tabs", 1),
++        (12, 10, Fraction, "10/12 tabs", 2),
++        (1, 0, Fraction, "1 tab", 0),
++        (3, 1, Hidden, "3 tabs", 0),
++    ] {
++        assert_eq!(
++            group_subtitle(tabs, open, style),
++            (text.to_string(), bright)
++        );
++    }
++}
++
+ #[test]
+ fn summary_pane_kind_icons_render_single_icon_for_homogeneous_tabs() {
+     assert_eq!(
