@@ -1,0 +1,538 @@
+diff --git a/app/assets/bundled/svg/envelope.svg b/app/assets/bundled/svg/envelope.svg
+new file mode 100644
+index 0000000..50c5dc6
+--- /dev/null
++++ b/app/assets/bundled/svg/envelope.svg
+@@ -0,0 +1,3 @@
++<svg width="20" height="16" viewBox="0 0 10 8" fill="none" xmlns="http://www.w3.org/2000/svg">
++<path d="M1.8 0.6H8.2A1.2 1.2 0 0 1 9.4 1.8V6.2A1.2 1.2 0 0 1 8.2 7.4H1.8A1.2 1.2 0 0 1 0.6 6.2V1.8A1.2 1.2 0 0 1 1.8 0.6ZM1 1.4L5 4.6L9 1.4" stroke="#FF0000" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>
++</svg>
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index c7048b3..76961d7 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -323,6 +323,7 @@ use crate::vim_registers::VimRegisters;
+ use crate::warp_managed_paths_watcher::{WarpManagedPathsWatcher, ensure_warp_watch_roots_exist};
+ use crate::workflows::aliases::WorkflowAliases;
+ use crate::workflows::local_workflows::LocalWorkflows;
++use crate::workspace::waiting_messages::WaitingMessagesModel;
+ use crate::workspace::{
+     ActiveSession, OneTimeModalModel, PaneViewLocator, ToastStack, Workspace, WorkspaceAction,
+ };
+@@ -2536,6 +2537,7 @@ pub(crate) fn initialize_app(
+     ctx.add_singleton_model(NotebookKeybindings::new);
+     ctx.add_singleton_model(TerminalKeybindings::new);
+     ctx.add_singleton_model(|_| ActiveSession::default());
++    ctx.add_singleton_model(WaitingMessagesModel::new);
+     ctx.add_singleton_model(|ctx| {
+         Listener::new(
+             server_api_provider.as_ref(ctx).get_cloud_objects_client(),
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index 0b97c58..2150d79 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -5,7 +5,7 @@ mod block_banner;
+ pub mod block_onboarding;
+ pub(crate) mod blocklist_filter;
+ mod bookmarks;
+-mod command_bar;
++pub(crate) mod command_bar;
+ mod context_menu;
+ pub mod init;
+ pub mod inline_banner;
+diff --git a/app/src/terminal/view/command_bar/mod.rs b/app/src/terminal/view/command_bar/mod.rs
+index dce34f6..384ede8 100644
+--- a/app/src/terminal/view/command_bar/mod.rs
++++ b/app/src/terminal/view/command_bar/mod.rs
+@@ -2,7 +2,7 @@
+ //! prompt into the agent's input; sending it is always left to the user.
+ 
+ mod fitting_row;
+-mod saved_prompts;
++pub(crate) mod saved_prompts;
+ 
+ use std::cmp::Ordering;
+ use std::sync::Arc;
+diff --git a/app/src/terminal/view/command_bar/saved_prompts.rs b/app/src/terminal/view/command_bar/saved_prompts.rs
+index 9e452f2..f35baa1 100644
+--- a/app/src/terminal/view/command_bar/saved_prompts.rs
++++ b/app/src/terminal/view/command_bar/saved_prompts.rs
+@@ -145,7 +145,7 @@ fn parse_color(value: &str) -> Option<ColorU> {
+ 
+ /// The words of a name regardless of case, dashes and order, so that `VISUAL GROK` is the same
+ /// agent as `grok-visual`.
+-fn words(name: &str) -> Vec<String> {
++pub(crate) fn words(name: &str) -> Vec<String> {
+     let name = name.to_lowercase();
+     let mut words: Vec<String> = name
+         .split(|c: char| !c.is_alphanumeric() && c != '_')
+diff --git a/app/src/workspace/mod.rs b/app/src/workspace/mod.rs
+index c380d19..aa031b3 100644
+--- a/app/src/workspace/mod.rs
++++ b/app/src/workspace/mod.rs
+@@ -23,6 +23,7 @@ pub mod tab_settings;
+ mod toast_stack;
+ pub mod util;
+ pub mod view;
++pub(crate) mod waiting_messages;
+ 
+ pub use action::{
+     AutoCloudHandoffTrigger, CommandSearchOptions, InitContent, RestoreConversationLayout,
+diff --git a/app/src/workspace/view.rs b/app/src/workspace/view.rs
+index 831e7ca..6b2b347 100644
+--- a/app/src/workspace/view.rs
++++ b/app/src/workspace/view.rs
+@@ -541,6 +541,7 @@ use crate::workspace::view::orchestration_launch_modal::{
+     OrchestrationLaunchModal, OrchestrationLaunchModalEvent,
+ };
+ use crate::workspace::view::right_panel::{RightPanelEvent, RightPanelView};
++use crate::workspace::waiting_messages::WaitingMessagesModel;
+ use crate::workspace::{ForkFromExchange, ForkedConversationDestination};
+ use crate::workspaces::update_manager::TeamUpdateManager;
+ use crate::workspaces::user_workspaces::{ResolvedTeamScope, UserWorkspaces};
+@@ -2986,6 +2987,10 @@ impl Workspace {
+             ctx.notify();
+         });
+ 
++        ctx.observe(&WaitingMessagesModel::handle(ctx), |_, _, ctx| {
++            ctx.notify();
++        });
++
+         let changelog_model = ChangelogModel::handle(ctx);
+         ctx.subscribe_to_model(&changelog_model, |me, _, event, ctx| {
+             me.handle_changelog_event(event, ctx);
+diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
+index ef30033..692316b 100644
+--- a/app/src/workspace/view/vertical_tabs.rs
++++ b/app/src/workspace/view/vertical_tabs.rs
+@@ -27,8 +27,8 @@ use warpui::elements::{
+     Border, ChildAnchor, Clipped, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox,
+     Container, CornerRadius, CrossAxisAlignment, DispatchEventResult, DragAxis, DragBarSide,
+     Draggable, DropShadow, DropTarget, Element, Empty, EventHandler, Expanded, Fill as ElementFill,
+-    Flex, Highlight, Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle,
+-    OffsetPositioning, Padding, ParentAnchor, ParentElement, ParentOffsetBounds,
++    Flex, Highlight, Hoverable, Icon as WarpUiIcon, MainAxisAlignment, MainAxisSize,
++    MouseStateHandle, OffsetPositioning, Padding, ParentAnchor, ParentElement, ParentOffsetBounds,
+     PositionedElementAnchor, PositionedElementOffsetBounds, Radius, Resizable,
+     ResizableStateHandle, SavePosition, ScrollTarget, ScrollToPositionMode, ScrollbarWidth,
+     Shrinkable, Stack, Text, resizable_state_handle,
+@@ -90,6 +90,7 @@ use crate::workspace::tab_settings::{
+ use crate::workspace::view::vertical_tabs::telemetry::{
+     VerticalTabsChipEntrypoint, VerticalTabsTelemetryEvent,
+ };
++use crate::workspace::waiting_messages::{WaitingMessages, WaitingMessagesModel};
+ use crate::workspace::{
+     PaneViewLocator, TabBarLocation, TabContextMenuAnchor, VerticalTabsPaneContextMenuTarget,
+     VerticalTabsPaneDropTargetData, Workspace,
+@@ -426,6 +427,7 @@ fn render_pane_row_element(
+     });
+     let row_position_id = vtab_pane_row_position_id(props.pane_group_id, props.pane_id);
+     let PaneProps {
++        waiting_messages: _,
+         pane_id,
+         pane_group_id,
+         is_active_tab,
+@@ -875,6 +877,7 @@ impl VerticalTabsPanelState {
+ }
+ 
+ struct PaneProps<'a> {
++    waiting_messages: Option<WaitingMessages>,
+     pane_id: PaneId,
+     pane_group_id: EntityId,
+     is_active_tab: bool,
+@@ -2919,6 +2922,63 @@ fn group_agents(
+     })
+ }
+ 
++/// The unread messages from other agents for the agent in this pane, whether it is running or not.
++fn waiting_messages<'a>(
++    pane_group: &PaneGroup,
++    pane_id: PaneId,
++    app: &'a AppContext,
++) -> Option<&'a WaitingMessages> {
++    let TypedPane::Terminal(_) = pane_group.resolve_pane_type(pane_id, app) else {
++        return None;
++    };
++    let configuration = pane_group.pane_by_id(pane_id)?.pane_configuration();
++    let configuration = configuration.as_ref(app);
++    let tab_title = pane_group.custom_title(app);
++    let names = [
++        configuration.custom_vertical_tabs_title(),
++        tab_title.as_deref(),
++        Some(configuration.title()),
++    ];
++    WaitingMessagesModel::as_ref(app).for_agent(names.into_iter().flatten())
++}
++
++/// How many unread messages the agents of a group have, and whether one of them asks for something
++/// to be done.
++fn group_waiting_messages(
++    workspace: &Workspace,
++    members: &[(usize, Option<Vec<PaneId>>)],
++    app: &AppContext,
++) -> (usize, bool) {
++    let mut count = 0;
++    let mut is_action = false;
++    for (tab_index, _) in members {
++        let pane_group = workspace.tabs[*tab_index].pane_group.as_ref(app);
++        for pane_id in pane_group.visible_pane_ids() {
++            if let Some(messages) = waiting_messages(pane_group, pane_id, app) {
++                count += messages.count;
++                is_action |= messages.is_action;
++            }
++        }
++    }
++    (count, is_action)
++}
++
++/// The color of the envelope and of the text next to it: calm, unless there is something to do.
++fn waiting_messages_color(is_action: bool, theme: &WarpTheme) -> WarpThemeFill {
++    if is_action {
++        theme.main_text_color(theme.background())
++    } else {
++        theme.sub_text_color(theme.background())
++    }
++}
++
++fn render_envelope(color: WarpThemeFill) -> Box<dyn Element> {
++    ConstrainedBox::new(WarpUiIcon::new("bundled/svg/envelope.svg", color).finish())
++        .with_width(9.)
++        .with_height(7.2)
++        .finish()
++}
++
+ /// The second line of a group header, and how many of its first characters are bright. `open_tabs`
+ /// is 0 for an expanded group: there the agents' own rows show which ones are running.
+ fn group_subtitle(tabs: usize, open_tabs: usize, style: OpenSessions) -> (String, usize) {
+@@ -2938,7 +2998,8 @@ fn group_subtitle(tabs: usize, open_tabs: usize, style: OpenSessions) -> (String
+ /// collapse; double-clicking opens the inline rename editor.
+ ///
+ /// `collapsed_agents` is what the agents of a collapsed group are doing. `None` when no agent is
+-/// running, and when the group is expanded: then the agents' own rows show it.
++/// running, and when the group is expanded: then the agents' own rows show it. The same goes for
++/// `waiting_messages`, the result of [`group_waiting_messages`].
+ #[allow(clippy::too_many_arguments)]
+ fn render_grouped_tabs_header(
+     group: &TabGroup,
+@@ -2951,6 +3012,7 @@ fn render_grouped_tabs_header(
+     is_being_renamed: bool,
+     rename_editor: Option<&ViewHandle<EditorView>>,
+     collapsed_agents: Option<&GroupAgents>,
++    waiting_messages: (usize, bool),
+     house: House,
+     ctx: &AppContext,
+ ) -> Box<dyn Element> {
+@@ -3022,6 +3084,26 @@ fn render_grouped_tabs_header(
+             (0..bright_chars).collect(),
+         )
+         .finish();
++    let subtitle = match waiting_messages {
++        (0, _) => subtitle,
++        (count, is_action) => {
++            let color = waiting_messages_color(is_action, theme);
++            let text = |text: String, color: WarpThemeFill| {
++                Text::new_inline(text, font_family, 10.)
++                    .with_color(color.into())
++                    .finish()
++            };
++            Flex::row()
++                .with_main_axis_size(MainAxisSize::Min)
++                .with_cross_axis_alignment(CrossAxisAlignment::Center)
++                .with_spacing(3.)
++                .with_child(subtitle)
++                .with_child(text("·".to_string(), sub_text_color))
++                .with_child(render_envelope(color))
++                .with_child(text(count.to_string(), color))
++                .finish()
++        }
++    };
+     let text_column: Box<dyn Element> = Flex::column()
+         .with_main_axis_size(MainAxisSize::Min)
+         .with_cross_axis_alignment(CrossAxisAlignment::Start)
+@@ -3239,6 +3321,11 @@ fn render_grouped_tab_container(
+             },
+         };
+         let collapsed_agents = agents.filter(|_| is_collapsed);
++        let waiting_messages = if is_collapsed {
++            group_waiting_messages(workspace, members, app)
++        } else {
++            (0, false)
++        };
+         let header = render_grouped_tabs_header(
+             &group,
+             &state.search_query,
+@@ -3250,6 +3337,7 @@ fn render_grouped_tab_container(
+             is_being_renamed,
+             rename_editor.as_ref(),
+             collapsed_agents.as_ref(),
++            waiting_messages,
+             house,
+             app,
+         );
+@@ -4218,6 +4306,7 @@ impl<'a> PaneProps<'a> {
+         let house = running_agent_house(&typed, app).unwrap_or_default();
+         Some(Self {
+             house,
++            waiting_messages: waiting_messages(pane_group, display_pane_id, app).cloned(),
+             pane_id,
+             pane_group_id,
+             is_active_tab,
+@@ -4996,6 +5085,29 @@ fn render_git_branch_text(
+         .finish()
+ }
+ 
++/// In place of the git branch, and as large.
++fn render_waiting_senders(
++    senders: &str,
++    color: WarpThemeFill,
++    appearance: &Appearance,
++) -> Box<dyn Element> {
++    Flex::row()
++        .with_cross_axis_alignment(CrossAxisAlignment::Center)
++        .with_spacing(3.)
++        .with_child(render_envelope(color))
++        .with_child(
++            Shrinkable::new(
++                1.,
++                Text::new_inline(senders.to_string(), appearance.ui_font_family(), 10.)
++                    .with_clip(ClipConfig::ellipsis())
++                    .with_color(color.into())
++                    .finish(),
++            )
++            .finish(),
++        )
++        .finish()
++}
++
+ enum MetadataLeftContent {
+     GitBranch(Option<String>),
+     WorkingDirectory(String),
+@@ -7768,6 +7880,14 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+                 }
+             };
+ 
++            let subtitle = match &props.waiting_messages {
++                Some(messages) => {
++                    let color = waiting_messages_color(messages.is_action, theme);
++                    Some(render_waiting_senders(&messages.senders, color, appearance))
++                }
++                None => subtitle,
++            };
++
+             (title, subtitle)
+         } else {
+             let title = render_pane_title_slot(
+diff --git a/app/src/workspace/waiting_messages.rs b/app/src/workspace/waiting_messages.rs
+new file mode 100644
+index 0000000..551c7ad
+--- /dev/null
++++ b/app/src/workspace/waiting_messages.rs
+@@ -0,0 +1,143 @@
++//! Messages that other agents have left for an agent and that it has not read yet. A program outside
++//! of the app finds them and writes `poruke.json` in the local config directory; here the file is
++//! only read.
++
++use std::path::PathBuf;
++use std::time::{Duration, SystemTime};
++
++use serde::Deserialize;
++use warpui::r#async::Timer;
++use warpui::{Entity, ModelContext, SingletonEntity};
++
++use crate::terminal::view::command_bar::saved_prompts::words;
++
++const FILE_NAME: &str = "poruke.json";
++const CHECK_INTERVAL: Duration = Duration::from_secs(3);
++/// The file is written at least once a minute. If it is older than this, the program is not running
++/// and would not take away the messages that have been read.
++const MAX_AGE: Duration = Duration::from_secs(5 * 60);
++
++/// The unread messages of one agent.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct WaitingMessages {
++    /// The words of each name that the agent or its tab may have.
++    names: Vec<Vec<String>>,
++    pub senders: String,
++    pub count: usize,
++    /// Whether one of the messages asks the agent to do something.
++    pub is_action: bool,
++}
++
++/// The file's contents.
++#[derive(Deserialize)]
++struct MessagesFile {
++    agents: Vec<AgentEntry>,
++}
++
++#[derive(Deserialize)]
++struct AgentEntry {
++    names: Vec<String>,
++    from: String,
++    count: usize,
++    #[serde(default)]
++    action: bool,
++}
++
++fn parse(contents: &str) -> serde_json::Result<Vec<WaitingMessages>> {
++    let file: MessagesFile = serde_json::from_str(contents)?;
++    Ok(file
++        .agents
++        .into_iter()
++        .filter(|agent| agent.count > 0)
++        .map(|agent| WaitingMessages {
++            names: agent
++                .names
++                .iter()
++                .map(|name| words(name))
++                .filter(|name| !name.is_empty())
++                .collect(),
++            senders: agent.from,
++            count: agent.count,
++            is_action: agent.action,
++        })
++        .collect())
++}
++
++fn is_recent(modified: SystemTime, now: SystemTime) -> bool {
++    now.duration_since(modified)
++        .map_or(true, |age| age < MAX_AGE)
++}
++
++fn file_path() -> PathBuf {
++    warp_core::paths::config_local_dir().join(FILE_NAME)
++}
++
++#[derive(Default)]
++pub(crate) struct WaitingMessagesModel {
++    agents: Vec<WaitingMessages>,
++    /// When the file that was read last was written. `None` without a recent file.
++    modified: Option<SystemTime>,
++}
++
++impl WaitingMessagesModel {
++    pub(crate) fn new(ctx: &mut ModelContext<Self>) -> Self {
++        let mut model = Self::default();
++        model.check(ctx);
++        model
++    }
++
++    /// The messages for the agent that is known by one of `names`.
++    pub(crate) fn for_agent<'a>(
++        &self,
++        names: impl IntoIterator<Item = &'a str>,
++    ) -> Option<&WaitingMessages> {
++        if self.agents.is_empty() {
++            return None;
++        }
++        names.into_iter().find_map(|name| {
++            let name = words(name);
++            self.agents.iter().find(|agent| agent.names.contains(&name))
++        })
++    }
++
++    /// Reads the file if it has changed, now and from time to time. Observers are only notified if
++    /// there is something else to show, because that redraws the window.
++    fn check(&mut self, ctx: &mut ModelContext<Self>) {
++        let modified = std::fs::metadata(file_path())
++            .and_then(|metadata| metadata.modified())
++            .ok()
++            .filter(|modified| is_recent(*modified, SystemTime::now()));
++        if modified != self.modified
++            && let Some(agents) = Self::read(modified.is_some())
++        {
++            self.modified = modified;
++            if agents != self.agents {
++                self.agents = agents;
++                ctx.notify();
++            }
++        }
++        ctx.spawn(Timer::after(CHECK_INTERVAL), |me, _, ctx| me.check(ctx));
++    }
++
++    /// `None` if the file cannot be read right now.
++    fn read(has_file: bool) -> Option<Vec<WaitingMessages>> {
++        if !has_file {
++            return Some(Vec::new());
++        }
++        let contents = std::fs::read_to_string(file_path()).ok()?;
++        Some(parse(&contents).unwrap_or_else(|err| {
++            log::warn!("Ignoring invalid {FILE_NAME}: {err}");
++            Vec::new()
++        }))
++    }
++}
++
++impl Entity for WaitingMessagesModel {
++    type Event = ();
++}
++
++impl SingletonEntity for WaitingMessagesModel {}
++
++#[cfg(test)]
++#[path = "waiting_messages_tests.rs"]
++mod tests;
+diff --git a/app/src/workspace/waiting_messages_tests.rs b/app/src/workspace/waiting_messages_tests.rs
+new file mode 100644
+index 0000000..efe5251
+--- /dev/null
++++ b/app/src/workspace/waiting_messages_tests.rs
+@@ -0,0 +1,59 @@
++use super::*;
++
++fn model(contents: &str) -> WaitingMessagesModel {
++    WaitingMessagesModel {
++        agents: parse(contents).unwrap(),
++        modified: None,
++    }
++}
++
++#[test]
++fn waiting_messages_are_found_by_any_name_of_the_agent() {
++    let model = model(
++        r#"{"agents": [
++            {"names": ["bag", "BABES AND GIRLS"], "from": "seo", "count": 1, "action": true},
++            {"names": ["gallery grok"], "from": "backup, seo", "count": 3},
++            {"names": ["be"], "from": "bag", "count": 0},
++            {"names": ["", "-"], "from": "nobody", "count": 1}
++        ]}"#,
++    );
++    let found = |names: &[&str]| {
++        model.for_agent(names.iter().copied()).map(|messages| {
++            (
++                messages.senders.as_str(),
++                messages.count,
++                messages.is_action,
++            )
++        })
++    };
++    assert_eq!(found(&["BAG"]), Some(("seo", 1, true)));
++    assert_eq!(found(&["babes-and-girls"]), Some(("seo", 1, true)));
++    assert_eq!(found(&["GROK-GALLERY"]), Some(("backup, seo", 3, false)));
++    // The name of the pane comes before that of the tab and the title.
++    assert_eq!(found(&["\u{2733} work", "bag"]), Some(("seo", 1, true)));
++    // Part of a name is another agent, and an agent without messages has no entry.
++    for names in [
++        &["gallery"][..],
++        &["gallery grok 2"],
++        &["be"],
++        &["", "-"],
++        &[],
++    ] {
++        assert_eq!(found(names), None, "{names:?}");
++    }
++}
++
++#[test]
++fn waiting_messages_of_a_program_that_stopped_are_not_shown() {
++    let now = SystemTime::now();
++    assert!(is_recent(now - Duration::from_secs(70), now));
++    assert!(!is_recent(now - MAX_AGE, now));
++    // A clock that was set back must not hide them.
++    assert!(is_recent(now + Duration::from_secs(60), now));
++}
++
++#[test]
++fn waiting_messages_need_a_complete_file() {
++    assert!(parse(r#"{"agents": [{"names": ["bag"]"#).is_err());
++    assert_eq!(parse(r#"{"agents": []}"#).unwrap(), Vec::new());
++}
