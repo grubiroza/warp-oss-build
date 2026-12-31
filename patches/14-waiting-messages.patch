@@ -102,7 +102,7 @@ index 831e7ca..6b2b347 100644
          ctx.subscribe_to_model(&changelog_model, |me, _, event, ctx| {
              me.handle_changelog_event(event, ctx);
 diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
-index ef30033..692316b 100644
+index ef30033..d6c8ca0 100644
 --- a/app/src/workspace/view/vertical_tabs.rs
 +++ b/app/src/workspace/view/vertical_tabs.rs
 @@ -27,8 +27,8 @@ use warpui::elements::{
@@ -196,8 +196,8 @@ index ef30033..692316b 100644
 +
 +fn render_envelope(color: WarpThemeFill) -> Box<dyn Element> {
 +    ConstrainedBox::new(WarpUiIcon::new("bundled/svg/envelope.svg", color).finish())
-+        .with_width(9.)
-+        .with_height(7.2)
++        .with_width(10.)
++        .with_height(8.)
 +        .finish()
 +}
 +
@@ -222,7 +222,7 @@ index ef30033..692316b 100644
      house: House,
      ctx: &AppContext,
  ) -> Box<dyn Element> {
-@@ -3022,6 +3084,26 @@ fn render_grouped_tabs_header(
+@@ -3022,6 +3084,27 @@ fn render_grouped_tabs_header(
              (0..bright_chars).collect(),
          )
          .finish();
@@ -239,7 +239,8 @@ index ef30033..692316b 100644
 +                .with_main_axis_size(MainAxisSize::Min)
 +                .with_cross_axis_alignment(CrossAxisAlignment::Center)
 +                .with_spacing(3.)
-+                .with_child(subtitle)
++                // Gives way to the buttons that appear on hover; the envelope stays.
++                .with_child(Shrinkable::new(1., subtitle).finish())
 +                .with_child(text("·".to_string(), sub_text_color))
 +                .with_child(render_envelope(color))
 +                .with_child(text(count.to_string(), color))
@@ -249,7 +250,7 @@ index ef30033..692316b 100644
      let text_column: Box<dyn Element> = Flex::column()
          .with_main_axis_size(MainAxisSize::Min)
          .with_cross_axis_alignment(CrossAxisAlignment::Start)
-@@ -3239,6 +3321,11 @@ fn render_grouped_tab_container(
+@@ -3239,6 +3322,11 @@ fn render_grouped_tab_container(
              },
          };
          let collapsed_agents = agents.filter(|_| is_collapsed);
@@ -261,7 +262,7 @@ index ef30033..692316b 100644
          let header = render_grouped_tabs_header(
              &group,
              &state.search_query,
-@@ -3250,6 +3337,7 @@ fn render_grouped_tab_container(
+@@ -3250,6 +3338,7 @@ fn render_grouped_tab_container(
              is_being_renamed,
              rename_editor.as_ref(),
              collapsed_agents.as_ref(),
@@ -269,7 +270,7 @@ index ef30033..692316b 100644
              house,
              app,
          );
-@@ -4218,6 +4306,7 @@ impl<'a> PaneProps<'a> {
+@@ -4218,6 +4307,7 @@ impl<'a> PaneProps<'a> {
          let house = running_agent_house(&typed, app).unwrap_or_default();
          Some(Self {
              house,
@@ -277,7 +278,7 @@ index ef30033..692316b 100644
              pane_id,
              pane_group_id,
              is_active_tab,
-@@ -4996,6 +5085,29 @@ fn render_git_branch_text(
+@@ -4996,6 +5086,29 @@ fn render_git_branch_text(
          .finish()
  }
  
@@ -307,7 +308,7 @@ index ef30033..692316b 100644
  enum MetadataLeftContent {
      GitBranch(Option<String>),
      WorkingDirectory(String),
-@@ -7768,6 +7880,14 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+@@ -7768,6 +7881,14 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
                  }
              };
  
