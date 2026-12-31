@@ -1,0 +1,472 @@
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index 76961d7..1db175a 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -323,6 +323,7 @@ use crate::vim_registers::VimRegisters;
+ use crate::warp_managed_paths_watcher::{WarpManagedPathsWatcher, ensure_warp_watch_roots_exist};
+ use crate::workflows::aliases::WorkflowAliases;
+ use crate::workflows::local_workflows::LocalWorkflows;
++use crate::workspace::agent_times::AgentTimesModel;
+ use crate::workspace::waiting_messages::WaitingMessagesModel;
+ use crate::workspace::{
+     ActiveSession, OneTimeModalModel, PaneViewLocator, ToastStack, Workspace, WorkspaceAction,
+@@ -2538,6 +2539,7 @@ pub(crate) fn initialize_app(
+     ctx.add_singleton_model(TerminalKeybindings::new);
+     ctx.add_singleton_model(|_| ActiveSession::default());
+     ctx.add_singleton_model(WaitingMessagesModel::new);
++    ctx.add_singleton_model(AgentTimesModel::new);
+     ctx.add_singleton_model(|ctx| {
+         Listener::new(
+             server_api_provider.as_ref(ctx).get_cloud_objects_client(),
+diff --git a/app/src/terminal/cli_agent_sessions/mod.rs b/app/src/terminal/cli_agent_sessions/mod.rs
+index 602291b..b65905f 100644
+--- a/app/src/terminal/cli_agent_sessions/mod.rs
++++ b/app/src/terminal/cli_agent_sessions/mod.rs
+@@ -4,7 +4,7 @@ pub mod listener;
+ pub(crate) mod plugin_manager;
+ 
+ use std::collections::{HashMap, HashSet};
+-use std::time::Duration;
++use std::time::{Duration, SystemTime};
+ 
+ use event::{CLIAgentEvent, CLIAgentEventSource, CLIAgentEventType};
+ use warp_core::execution_mode::AppExecutionMode;
+@@ -81,6 +81,10 @@ pub struct CLIAgentSessionContext {
+     pub has_background_tasks: bool,
+     /// Whether the agent will wake itself at a scheduled time.
+     pub has_schedule: bool,
++    /// When the last prompt was sent.
++    pub prompted_at: Option<SystemTime>,
++    /// When the agent last answered, failed or started to wait for the user.
++    pub stopped_at: Option<SystemTime>,
+ }
+ 
+ /// State of the rich input editor for composing a prompt to send to a CLI agent.
+@@ -239,6 +243,7 @@ impl CLIAgentSession {
+         let new_status = match &event.event {
+             CLIAgentEventType::PromptSubmit => {
+                 self.session_context.query = event.payload.query.clone();
++                self.session_context.prompted_at = Some(SystemTime::now());
+                 self.session_context.response = None;
+                 self.session_context.has_background_tasks = false;
+                 self.clear_permission_scoped_state();
+@@ -323,6 +328,9 @@ impl CLIAgentSession {
+             CLIAgentEventType::Unknown(_) => return None,
+         };
+ 
++        if !matches!(new_status, CLIAgentSessionStatus::InProgress) {
++            self.session_context.stopped_at = Some(SystemTime::now());
++        }
+         self.status = new_status.clone();
+         Some(new_status)
+     }
+@@ -440,6 +448,10 @@ impl CLIAgentSessionsModel {
+         self.sessions.get(&terminal_view_id)
+     }
+ 
++    pub(crate) fn sessions(&self) -> impl Iterator<Item = (EntityId, &CLIAgentSession)> {
++        self.sessions.iter().map(|(id, session)| (*id, session))
++    }
++
+     /// Returns `true` if the rich input editor is currently open for this terminal.
+     pub fn is_input_open(&self, terminal_view_id: EntityId) -> bool {
+         self.sessions
+@@ -721,6 +733,7 @@ impl CLIAgentSessionsModel {
+         }
+ 
+         session.status = CLIAgentSessionStatus::Cancelled;
++        session.session_context.stopped_at = Some(SystemTime::now());
+         let agent = session.agent;
+         let session_context = Box::new(session.session_context.clone());
+         ctx.emit(CLIAgentSessionsModelEvent::StatusChanged {
+diff --git a/app/src/terminal/cli_agent_sessions/mod_tests.rs b/app/src/terminal/cli_agent_sessions/mod_tests.rs
+index 643a69a..e52d08e 100644
+--- a/app/src/terminal/cli_agent_sessions/mod_tests.rs
++++ b/app/src/terminal/cli_agent_sessions/mod_tests.rs
+@@ -1478,3 +1478,48 @@ fn second_ctrl_c_while_armed_reuses_the_existing_window() {
+         });
+     });
+ }
++
++#[test]
++fn the_time_of_a_turn_runs_from_the_prompt_until_the_agent_stops() {
++    use crate::workspace::agent_times::agent_time;
++
++    let mut session = blocked_claude_session_with_permission_state();
++    session.status = CLIAgentSessionStatus::Success;
++    let event = |event| CLIAgentEvent {
++        source: CLIAgentEventSource::RichPlugin,
++        v: 1,
++        agent: CLIAgent::Claude,
++        event,
++        session_id: None,
++        cwd: None,
++        project: None,
++        payload: Default::default(),
++    };
++    let time_in = |session: &CLIAgentSession, minutes: u64| {
++        agent_time(
++            session,
++            SystemTime::now() + Duration::from_secs(minutes * 60 + 5),
++        )
++    };
++    assert_eq!(time_in(&session, 3), None);
++
++    session.apply_event(&event(CLIAgentEventType::PromptSubmit));
++    assert_eq!(time_in(&session, 0).as_deref(), Some("radi"));
++    assert_eq!(time_in(&session, 3).as_deref(), Some("radi 3 min"));
++
++    // An answered question continues the same turn.
++    let prompted_at = session.session_context.prompted_at;
++    session.apply_event(&event(CLIAgentEventType::PermissionRequest));
++    assert_eq!(time_in(&session, 2).as_deref(), Some("2 min"));
++    session.apply_event(&event(CLIAgentEventType::PermissionReplied));
++    assert_eq!(session.session_context.prompted_at, prompted_at);
++    assert_eq!(time_in(&session, 3).as_deref(), Some("radi 3 min"));
++
++    session.apply_event(&event(CLIAgentEventType::Stop));
++    assert_eq!(time_in(&session, 0).as_deref(), Some("sada"));
++    // Sitting at the prompt is not a new stop.
++    let stopped_at = session.session_context.stopped_at;
++    session.apply_event(&event(CLIAgentEventType::IdlePrompt));
++    assert_eq!(session.session_context.stopped_at, stopped_at);
++    assert_eq!(time_in(&session, 120).as_deref(), Some("2 h"));
++}
+diff --git a/app/src/ui_components/sidebar_style.rs b/app/src/ui_components/sidebar_style.rs
+index 960723b..911f2e7 100644
+--- a/app/src/ui_components/sidebar_style.rs
++++ b/app/src/ui_components/sidebar_style.rs
+@@ -133,6 +133,8 @@ pub(crate) struct SidebarStyle {
+     pub working_indicator: WorkingIndicator,
+     pub scheduled_indicator: ScheduledIndicator,
+     pub open_sessions: OpenSessions,
++    /// Whether rows show the time of their agent in place of the main git branch.
++    pub agent_times: bool,
+     /// Also the color of the dots.
+     pub ring_color: ColorU,
+     pub ring_thickness: f32,
+@@ -235,6 +237,7 @@ impl Default for SidebarStyle {
+             working_indicator: WorkingIndicator::Dots,
+             scheduled_indicator: ScheduledIndicator::Clock,
+             open_sessions: OpenSessions::Text,
++            agent_times: true,
+             ring_color: rgb(0xffc24d),
+             ring_thickness: 2.5,
+             ring_gap: 1.5,
+@@ -308,6 +311,7 @@ struct StyleFile {
+     scheduled_indicator: Option<String>,
+     /// `text`, `fraction` or `hidden`.
+     open_sessions: Option<String>,
++    agent_times: Option<bool>,
+     ring_color: Option<String>,
+     ring_thickness: Option<f32>,
+     ring_gap: Option<f32>,
+@@ -371,6 +375,7 @@ impl StyleFile {
+                 Some("hidden") => OpenSessions::Hidden,
+                 _ => default.open_sessions,
+             },
++            agent_times: self.agent_times.unwrap_or(default.agent_times),
+             ring_color: color(self.ring_color, default.ring_color),
+             ring_thickness: size(self.ring_thickness, default.ring_thickness, 0.5, 6.),
+             ring_gap: size(self.ring_gap, default.ring_gap, 0., 6.),
+diff --git a/app/src/ui_components/sidebar_style_tests.rs b/app/src/ui_components/sidebar_style_tests.rs
+index 3c9bf21..cd62b83 100644
+--- a/app/src/ui_components/sidebar_style_tests.rs
++++ b/app/src/ui_components/sidebar_style_tests.rs
+@@ -51,6 +51,12 @@ fn open_sessions_are_shown_as_the_file_says() {
+     assert_eq!(style("{}").open_sessions, OpenSessions::Text);
+ }
+ 
++#[test]
++fn agent_times_can_be_turned_off() {
++    assert!(style("{}").agent_times);
++    assert!(!style(r#"{"agent_times": false}"#).agent_times);
++}
++
+ #[test]
+ fn groups_and_agents_have_the_house_of_their_maker() {
+     for (name, house) in [
+diff --git a/app/src/workspace/agent_times.rs b/app/src/workspace/agent_times.rs
+new file mode 100644
+index 0000000..bba8eb0
+--- /dev/null
++++ b/app/src/workspace/agent_times.rs
+@@ -0,0 +1,78 @@
++//! How long an agent has been working, or how long ago it stopped, as shown in its row.
++
++use std::time::{Duration, SystemTime};
++
++use warpui::r#async::Timer;
++use warpui::{Entity, EntityId, ModelContext, SingletonEntity};
++
++use crate::terminal::cli_agent_sessions::{
++    CLIAgentSession, CLIAgentSessionStatus, CLIAgentSessionsModel,
++};
++
++const CHECK_INTERVAL: Duration = Duration::from_secs(5);
++
++/// "radi 3 min" while the agent works and "12 min" after it has stopped. `None` until it does
++/// something for the first time after the app has started.
++pub(crate) fn agent_time(session: &CLIAgentSession, now: SystemTime) -> Option<String> {
++    let context = &session.session_context;
++    Some(match &session.status {
++        CLIAgentSessionStatus::InProgress => match elapsed(context.prompted_at?, now) {
++            Some(time) => format!("radi {time}"),
++            None => "radi".to_owned(),
++        },
++        _ => elapsed(context.stopped_at?, now).unwrap_or_else(|| "sada".to_owned()),
++    })
++}
++
++/// `None` for less than a minute. A clock that was set back counts as that, too.
++fn elapsed(since: SystemTime, now: SystemTime) -> Option<String> {
++    let minutes = now.duration_since(since).unwrap_or_default().as_secs() / 60;
++    match minutes {
++        0 => None,
++        1..60 => Some(format!("{minutes} min")),
++        60..1440 => Some(format!("{} h", minutes / 60)),
++        _ => Some(format!("{} d", minutes / 1440)),
++    }
++}
++
++/// Notifies its observers when one of the times has to be drawn again. While nothing else happens
++/// in a window, that is at most once a minute per agent.
++pub(crate) struct AgentTimesModel {
++    shown: Vec<(EntityId, Option<String>)>,
++}
++
++impl AgentTimesModel {
++    pub(crate) fn new(ctx: &mut ModelContext<Self>) -> Self {
++        Self::schedule(ctx);
++        Self { shown: Vec::new() }
++    }
++
++    fn schedule(ctx: &mut ModelContext<Self>) {
++        ctx.spawn(Timer::after(CHECK_INTERVAL), |me, _, ctx| {
++            me.check(ctx);
++            Self::schedule(ctx);
++        });
++    }
++
++    fn check(&mut self, ctx: &mut ModelContext<Self>) {
++        let now = SystemTime::now();
++        let shown: Vec<_> = CLIAgentSessionsModel::as_ref(ctx)
++            .sessions()
++            .map(|(terminal_view_id, session)| (terminal_view_id, agent_time(session, now)))
++            .collect();
++        if shown != self.shown {
++            self.shown = shown;
++            ctx.notify();
++        }
++    }
++}
++
++impl Entity for AgentTimesModel {
++    type Event = ();
++}
++
++impl SingletonEntity for AgentTimesModel {}
++
++#[cfg(test)]
++#[path = "agent_times_tests.rs"]
++mod tests;
+diff --git a/app/src/workspace/agent_times_tests.rs b/app/src/workspace/agent_times_tests.rs
+new file mode 100644
+index 0000000..828e0e7
+--- /dev/null
++++ b/app/src/workspace/agent_times_tests.rs
+@@ -0,0 +1,15 @@
++use super::*;
++
++#[test]
++fn agent_times_are_whole_minutes_hours_and_days() {
++    let now = SystemTime::now();
++    let ago = |seconds| elapsed(now - Duration::from_secs(seconds), now);
++    assert_eq!(ago(0), None);
++    assert_eq!(ago(59), None);
++    assert_eq!(ago(60).as_deref(), Some("1 min"));
++    assert_eq!(ago(59 * 60 + 59).as_deref(), Some("59 min"));
++    assert_eq!(ago(60 * 60).as_deref(), Some("1 h"));
++    assert_eq!(ago(24 * 60 * 60 - 1).as_deref(), Some("23 h"));
++    assert_eq!(ago(50 * 60 * 60).as_deref(), Some("2 d"));
++    assert_eq!(elapsed(now + Duration::from_secs(600), now), None);
++}
+diff --git a/app/src/workspace/mod.rs b/app/src/workspace/mod.rs
+index aa031b3..b926804 100644
+--- a/app/src/workspace/mod.rs
++++ b/app/src/workspace/mod.rs
+@@ -1,5 +1,6 @@
+ mod action;
+ mod active_session;
++pub(crate) mod agent_times;
+ pub(crate) mod auto_handoff;
+ pub mod bonus_grant_notification_model;
+ #[cfg(target_os = "macos")]
+diff --git a/app/src/workspace/view.rs b/app/src/workspace/view.rs
+index 6b2b347..31211d8 100644
+--- a/app/src/workspace/view.rs
++++ b/app/src/workspace/view.rs
+@@ -492,6 +492,7 @@ use crate::workflows::{
+     AIWorkflowOrigin, WorkflowSelectionSource, WorkflowSource, WorkflowType, WorkflowViewMode,
+ };
+ use crate::workspace::action::CommandSearchOptions;
++use crate::workspace::agent_times::AgentTimesModel;
+ use crate::workspace::bonus_grant_notification_model::BonusGrantNotificationEvent;
+ #[cfg(target_os = "macos")]
+ use crate::workspace::cli_install;
+@@ -2991,6 +2992,10 @@ impl Workspace {
+             ctx.notify();
+         });
+ 
++        ctx.observe(&AgentTimesModel::handle(ctx), |_, _, ctx| {
++            ctx.notify();
++        });
++
+         let changelog_model = ChangelogModel::handle(ctx);
+         ctx.subscribe_to_model(&changelog_model, |me, _, event, ctx| {
+             me.handle_changelog_event(event, ctx);
+diff --git a/app/src/workspace/view/vertical_tabs.rs b/app/src/workspace/view/vertical_tabs.rs
+index d6c8ca0..4397f77 100644
+--- a/app/src/workspace/view/vertical_tabs.rs
++++ b/app/src/workspace/view/vertical_tabs.rs
+@@ -4,6 +4,7 @@ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
++use std::time::SystemTime;
+ 
+ use cloud_object_models::CloudAmbientAgentEnvironment;
+ use languages::language_by_local_filename;
+@@ -79,6 +80,7 @@ use crate::ui_components::sidebar_style::{
+ use crate::ui_components::working_dots::WorkingDots;
+ use crate::util::bindings::keybinding_name_to_display_string;
+ use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
++use crate::workspace::agent_times::agent_time;
+ use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
+ use crate::workspace::hoa_onboarding::HoaOnboardingStep;
+ use crate::workspace::sync_inputs::SyncedInputState;
+@@ -5086,13 +5088,15 @@ fn render_git_branch_text(
+         .finish()
+ }
+ 
+-/// In place of the git branch, and as large.
++/// In place of the git branch, and as large. `time` is that of the agent, if it is known.
+ fn render_waiting_senders(
+     senders: &str,
+     color: WarpThemeFill,
++    time: Option<&str>,
+     appearance: &Appearance,
+ ) -> Box<dyn Element> {
+-    Flex::row()
++    let theme = appearance.theme();
++    let mut row = Flex::row()
+         .with_cross_axis_alignment(CrossAxisAlignment::Center)
+         .with_spacing(3.)
+         .with_child(render_envelope(color))
+@@ -5105,8 +5109,20 @@ fn render_waiting_senders(
+                     .finish(),
+             )
+             .finish(),
+-        )
+-        .finish()
++        );
++    if let Some(time) = time {
++        row.add_child(
++            Text::new_inline(format!("· {time}"), appearance.ui_font_family(), 10.)
++                .with_color(theme.sub_text_color(theme.background()).into())
++                .finish(),
++        );
++    }
++    row.finish()
++}
++
++/// Whether the git branch says nothing about the tab.
++fn is_main_branch(git_branch: Option<&str>) -> bool {
++    git_branch.is_none_or(|branch| matches!(branch.trim(), "" | "main" | "master"))
+ }
+ 
+ enum MetadataLeftContent {
+@@ -7782,6 +7798,7 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+ 
+     let icon = render_row_icon(&props, appearance, app);
+ 
++    let mut hides_subtitle = false;
+     let primary_info = *TabSettings::as_ref(app).vertical_tabs_primary_info.value();
+     let compact_subtitle = resolve_compact_subtitle(
+         primary_info,
+@@ -7881,12 +7898,39 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+                 }
+             };
+ 
+-            let subtitle = match &props.waiting_messages {
+-                Some(messages) => {
++            // The time of the agent says more than a branch that is the same everywhere. A tab
++            // that the user has named does not need its directory either.
++            let shows_times = sidebar_style::current().agent_times
++                && matches!(compact_subtitle, VerticalTabsCompactSubtitle::Branch);
++            let time = CLIAgentSessionsModel::as_ref(app)
++                .session(terminal_view.id())
++                .filter(|_| shows_times)
++                .and_then(|session| agent_time(session, SystemTime::now()));
++            let has_own_name = props.custom_vertical_tabs_title.is_some()
++                || props.display_title_override.is_some();
++            let subtitle = match (&props.waiting_messages, time) {
++                (Some(messages), time) => {
+                     let color = waiting_messages_color(messages.is_action, theme);
+-                    Some(render_waiting_senders(&messages.senders, color, appearance))
++                    Some(render_waiting_senders(
++                        &messages.senders,
++                        color,
++                        time.as_deref(),
++                        appearance,
++                    ))
++                }
++                (None, Some(time)) => Some(
++                    Text::new_inline(time, font_family, 10.)
++                        .with_clip(ClipConfig::ellipsis())
++                        .with_color(sub_text_color.into())
++                        .finish(),
++                ),
++                (None, None)
++                    if shows_times && has_own_name && is_main_branch(git_branch.as_deref()) =>
++                {
++                    hides_subtitle = true;
++                    None
+                 }
+-                None => subtitle,
++                (None, None) => subtitle,
+             };
+ 
+             (title, subtitle)
+@@ -7940,7 +7984,7 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+ 
+     // Assemble text column: title + optional subtitle
+     // Top-align the icon when there are two lines of content; center for single-line rows.
+-    let icon_alignment = if subtitle_element.is_some() {
++    let icon_alignment = if subtitle_element.is_some() || hides_subtitle {
+         CrossAxisAlignment::Start
+     } else {
+         CrossAxisAlignment::Center
+@@ -7955,13 +7999,21 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
+     if let Some(subtitle) = subtitle_element {
+         text_col.add_child(subtitle);
+     }
++    let text_col = if hides_subtitle {
++        // As tall as with a second line, so that rows do not move when an agent starts.
++        ConstrainedBox::new(Align::new(text_col.finish()).left().finish())
++            .with_height((12. + 10.) * warpui::elements::DEFAULT_UI_LINE_HEIGHT_RATIO + 1.)
++            .finish()
++    } else {
++        text_col.finish()
++    };
+ 
+     let content = Flex::row()
+         .with_main_axis_size(MainAxisSize::Max)
+         .with_cross_axis_alignment(icon_alignment)
+         .with_spacing(ICON_WITH_STATUS_GAP)
+         .with_child(icon)
+-        .with_child(Shrinkable::new(1., text_col.finish()).finish())
++        .with_child(Shrinkable::new(1., text_col).finish())
+         .finish();
+ 
+     render_pane_row_element(props, Padding::uniform(8.), true, content, theme)
