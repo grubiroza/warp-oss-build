@@ -23,8 +23,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  WARP_COMMIT: 1ee63fe1878495b0a28875e95e1531d5cbb349a5
-  WARP_TAG: v0.2026.12.25.20.40.oss_00
+  WARP_COMMIT: a0ff931eee27327af383abd67dfe240f461cfe5f
+  WARP_TAG: v0.2026.12.30.03.53.oss_00
   RUSTUP_TOOLCHAIN: 1.100.1
   PROTOC_URL: https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-win64.zip
   PROTOC_SHA256: 45c8ba4bd45cee831504da9a1bd410e5c50e3a48bf658553de5586071e7640c0
@@ -33,7 +33,7 @@ env:
   FEATURES: release_bundle,gui,nld_classifier_v3,nld_heuristic_v2
   PROFILE: ${{ inputs.profile }}
   # Read by app/build.rs and by the program itself
-  GIT_RELEASE_TAG: v0.2026.12.25.20.40.oss_00
+  GIT_RELEASE_TAG: v0.2026.12.30.03.53.oss_00
   WARP_APP_NAME: WarpOss
   CARGO_BIN_NAME: oss
   CARGO_FULL_PROFILE: ${{ inputs.profile }}
@@ -136,7 +136,7 @@ jobs:
           Set-Location $env:SRC
           # app/build.rs copies DLLs into the folder of this profile
           $env:CARGO_FULL_PROFILE = 'debug'
-          cargo test --locked -p warp --lib --features $env:FEATURES --target $env:TARGET -- command_bar cli_agent_sessions current_prompt codex_commands_are codex_is_not_told sidebar_style open_sessions waiting_messages agent_times
+          cargo test --locked -p warp --lib --features $env:FEATURES --target $env:TARGET -- command_bar cli_agent_sessions current_prompt codex_commands_are codex_is_not_told sidebar_style open_sessions waiting_messages agent_times sidebar_width
           exit $LASTEXITCODE
 
       - name: Build
