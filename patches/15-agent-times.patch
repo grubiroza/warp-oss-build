@@ -80,16 +80,18 @@ index 602291b..b65905f 100644
          let session_context = Box::new(session.session_context.clone());
          ctx.emit(CLIAgentSessionsModelEvent::StatusChanged {
 diff --git a/app/src/terminal/cli_agent_sessions/mod_tests.rs b/app/src/terminal/cli_agent_sessions/mod_tests.rs
-index 643a69a..e52d08e 100644
+index 643a69a..49c80a0 100644
 --- a/app/src/terminal/cli_agent_sessions/mod_tests.rs
 +++ b/app/src/terminal/cli_agent_sessions/mod_tests.rs
-@@ -1478,3 +1478,48 @@ fn second_ctrl_c_while_armed_reuses_the_existing_window() {
+@@ -1478,3 +1478,50 @@ fn second_ctrl_c_while_armed_reuses_the_existing_window() {
          });
      });
  }
 +
 +#[test]
 +fn the_time_of_a_turn_runs_from_the_prompt_until_the_agent_stops() {
++    use std::time::SystemTime;
++
 +    use crate::workspace::agent_times::agent_time;
 +
 +    let mut session = blocked_claude_session_with_permission_state();
