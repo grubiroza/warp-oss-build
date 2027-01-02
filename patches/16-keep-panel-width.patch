@@ -1,0 +1,230 @@
+diff --git a/crates/warpui_core/src/elements/gui/resizable.rs b/crates/warpui_core/src/elements/gui/resizable.rs
+index bf8f8ea..352f89e 100644
+--- a/crates/warpui_core/src/elements/gui/resizable.rs
++++ b/crates/warpui_core/src/elements/gui/resizable.rs
+@@ -71,14 +71,20 @@ impl ResizableState {
+             mode: Default::default(),
+         }
+     }
++    /// The size on screen: the chosen size, kept within the current bounds.
++    ///
++    /// The bounds follow the window, which can become tiny for a moment (a minimized window
++    /// without native decorations is 160x28 on Windows). The chosen size is therefore left
++    /// alone, and comes back together with the window.
+     pub fn size(&self) -> f32 {
+-        self.size
++        match self.bounds {
++            Some((min, max)) => self.size.clamp(min, max),
++            None => self.size,
++        }
+     }
+ 
+     pub fn clamp_size(&mut self) {
+-        if let Some((min, max)) = self.bounds {
+-            self.size = self.size.clamp(min, max);
+-        }
++        self.size = self.size();
+     }
+ 
+     fn check_for_resize(
+@@ -115,13 +121,13 @@ impl ResizableState {
+                 DragBarSide::Top => old_position.y() - new_position.y(),
+             };
+ 
+-            let old_size = self.size;
++            let old_size = self.size();
+             if delta.abs() >= f32::EPSILON {
+                 resized = true;
+-                self.size += delta;
++                self.size = old_size + delta;
+                 self.clamp_size();
+             }
+-            let size = self.size;
++            let size = self.size();
+ 
+             // The last position should reflect the latest position of the dragbar.
+             let last_position = match dragbar_side {
+@@ -339,12 +345,9 @@ impl Element for Resizable {
+                 new_bounds = (new_bounds.0, new_bounds.0);
+             }
+             self.state().bounds = Some(new_bounds);
+-
+-            // With new bounds, we should also clamp the current width/height.
+-            self.state().clamp_size();
+         }
+ 
+-        let size = self.state().size;
++        let size = self.state().size();
+ 
+         // We set the child constraints to never be greater than the current width/height constraint.
+         let child_constraint = match self.direction {
+@@ -500,3 +503,7 @@ fn dispatch_callback(callback: Option<&mut Handler>, ctx: &mut EventContext, app
+         callback(ctx, app);
+     }
+ }
++
++#[cfg(test)]
++#[path = "resizable_tests.rs"]
++mod tests;
+diff --git a/crates/warpui_core/src/elements/gui/resizable_tests.rs b/crates/warpui_core/src/elements/gui/resizable_tests.rs
+new file mode 100644
+index 0000000..9ae5e37
+--- /dev/null
++++ b/crates/warpui_core/src/elements/gui/resizable_tests.rs
+@@ -0,0 +1,156 @@
++use std::cell::RefCell;
++use std::rc::Rc;
++
++use pathfinder_geometry::vector::vec2f;
++
++use super::*;
++use crate::elements::Rect;
++use crate::platform::WindowStyle;
++use crate::{
++    App, AppContext, Entity, EntityIdSet, Event, Presenter, TypedActionView, WindowId,
++    WindowInvalidation,
++};
++
++const MIN_WIDTH: f32 = 200.;
++const WINDOW: (f32, f32) = (1000., 600.);
++/// What a minimized window without native decorations reports on Windows.
++const MINIMIZED: (f32, f32) = (160., 28.);
++
++/// A side panel that may take up to half of the window.
++struct View {
++    width: ResizableStateHandle,
++}
++
++impl Entity for View {
++    type Event = ();
++}
++
++impl crate::core::View for View {
++    fn ui_name() -> &'static str {
++        "resizable_test_view"
++    }
++
++    fn render(&self, _: &AppContext) -> Box<dyn Element> {
++        Resizable::new(self.width.clone(), Rect::new().finish())
++            .with_bounds_callback(Box::new(|window_size| {
++                (MIN_WIDTH, (window_size.x() / 2.).max(MIN_WIDTH))
++            }))
++            .finish()
++    }
++}
++
++impl TypedActionView for View {
++    type Action = ();
++}
++
++fn with_panel(
++    width: f32,
++    test: impl FnOnce(&ResizableStateHandle, &Rc<RefCell<Presenter>>, WindowId, &mut AppContext)
++    + 'static,
++) {
++    App::test((), |mut app| async move {
++        let app = &mut app;
++        let handle = resizable_state_handle(width);
++        let view_handle = handle.clone();
++        let (window_id, _) =
++            app.add_window(WindowStyle::NotStealFocus, |_| View { width: view_handle });
++        let mut updated = EntityIdSet::default();
++        updated.insert(app.root_view_id(window_id).unwrap());
++        app.update(move |ctx| {
++            let mut presenter = Presenter::new(window_id);
++            presenter.invalidate(
++                WindowInvalidation {
++                    updated,
++                    ..Default::default()
++                },
++                ctx,
++            );
++            test(&handle, &Rc::new(RefCell::new(presenter)), window_id, ctx);
++        });
++    })
++}
++
++fn draw(presenter: &Rc<RefCell<Presenter>>, (width, height): (f32, f32), ctx: &mut AppContext) {
++    presenter
++        .borrow_mut()
++        .build_scene(vec2f(width, height), 1., None, ctx);
++}
++
++fn drag(
++    from: f32,
++    to: f32,
++    presenter: &Rc<RefCell<Presenter>>,
++    window_id: WindowId,
++    ctx: &mut AppContext,
++) {
++    let events = [
++        Event::LeftMouseDown {
++            position: vec2f(from, 10.),
++            modifiers: Default::default(),
++            click_count: 1,
++            is_first_mouse: false,
++        },
++        Event::LeftMouseDragged {
++            position: vec2f(to, 10.),
++            modifiers: Default::default(),
++        },
++        Event::LeftMouseUp {
++            position: vec2f(to, 10.),
++            modifiers: Default::default(),
++        },
++    ];
++    for event in events {
++        ctx.simulate_window_event(event, window_id, presenter.clone());
++    }
++}
++
++fn size(handle: &ResizableStateHandle) -> f32 {
++    handle.lock().unwrap().size()
++}
++
++#[test]
++fn test_resizable_keeps_its_size_while_the_window_is_minimized() {
++    with_panel(320., |handle, presenter, window_id, ctx| {
++        draw(presenter, WINDOW, ctx);
++        assert_eq!(size(handle), 320.);
++
++        draw(presenter, MINIMIZED, ctx);
++        assert_eq!(size(handle), MIN_WIDTH);
++
++        draw(presenter, WINDOW, ctx);
++        assert_eq!(size(handle), 320.);
++
++        // The edge is back at 320 on screen too: it can be grabbed there.
++        drag(318., 418., presenter, window_id, ctx);
++        assert_eq!(size(handle), 420.);
++    });
++}
++
++#[test]
++fn test_resizable_keeps_a_dragged_size_while_the_window_is_minimized() {
++    with_panel(248., |handle, presenter, window_id, ctx| {
++        draw(presenter, WINDOW, ctx);
++        drag(246., 346., presenter, window_id, ctx);
++        assert_eq!(size(handle), 348.);
++
++        draw(presenter, MINIMIZED, ctx);
++        draw(presenter, WINDOW, ctx);
++        assert_eq!(size(handle), 348.);
++    });
++}
++
++#[test]
++fn test_resizable_drag_starts_from_the_size_on_screen() {
++    with_panel(480., |handle, presenter, window_id, ctx| {
++        // Half of this window is 300, so the panel is narrower than its stored size.
++        let narrow = (600., 600.);
++        draw(presenter, narrow, ctx);
++        assert_eq!(size(handle), 300.);
++
++        drag(298., 258., presenter, window_id, ctx);
++        assert_eq!(size(handle), 260.);
++
++        draw(presenter, WINDOW, ctx);
++        assert_eq!(size(handle), 260.);
++    });
++}
